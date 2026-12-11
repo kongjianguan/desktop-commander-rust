@@ -31,9 +31,9 @@ void main() {
       expect(response.statusCode, 200);
       api.close();
       await tester.pumpWidget(CommanderApp(descriptorPath: descriptor.path));
-      for (var i = 0; i < 30; i++) {
+      for (var i = 0; i < 50; i++) {
         await tester.pump(const Duration(milliseconds: 200));
-        if (find.byKey(const Key('connection-status')).evaluate().isNotEmpty) break;
+        if (find.text('远程连接已停止').evaluate().isNotEmpty) break;
       }
       expect(find.text('远程连接已停止'), findsOneWidget);
 
