@@ -164,7 +164,7 @@ impl Cloud {
             .append_pair("select", "id")
             .append_pair("order", "created_at.asc")
             .append_pair("limit", "100");
-        let route = format!("{}?{}", url.path(), url.query().unwrap_or_default());
+        let route = format!("/rest/v1/mcp_remote_calls?{}", url.query().unwrap_or_default());
         let rows = self.request(reqwest::Method::GET, &route, None).await?;
         Ok(rows
             .as_array()
@@ -189,7 +189,7 @@ impl Cloud {
         let rows = self
             .request(
                 reqwest::Method::PATCH,
-                &format!("{}?{}", url.path(), url.query().unwrap()),
+                &format!("/rest/v1/mcp_remote_calls?{}", url.query().unwrap()),
                 Some(&json!({"status": "executing"})),
             )
             .await?;
