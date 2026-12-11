@@ -38,6 +38,7 @@ void main() {
       expect(find.text('远程连接已停止'), findsOneWidget);
       await tester.enterText(find.byKey(const Key('device-name')), 'Flutter E2E 设备');
       await tester.ensureVisible(find.byKey(const Key('save-settings')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('save-settings')));
       for (var i = 0; i < 30; i++) {
         await tester.pump(const Duration(milliseconds: 200));

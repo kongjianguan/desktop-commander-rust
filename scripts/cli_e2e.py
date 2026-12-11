@@ -29,7 +29,7 @@ def complete(name, **details):
 
 def call(*args, success=True):
     result = subprocess.run([str(EXE), "--config-dir", str(CONFIG), *args],
-                            capture_output=True, text=True, timeout=20)
+                            capture_output=True, text=True, encoding="utf-8", timeout=20)
     if success and result.returncode:
         raise AssertionError(f"{args}: {result.stdout}\n{result.stderr}")
     if not success and result.returncode == 0:
