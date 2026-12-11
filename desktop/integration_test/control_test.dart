@@ -33,10 +33,17 @@ void main() {
       await tester.pumpWidget(CommanderApp(descriptorPath: descriptor.path));
       for (var i = 0; i < 30; i++) {
         await tester.pump(const Duration(milliseconds: 200));
-        if (find.byKey(const Key('device-name')).evaluate().isNotEmpty) break;
+        if (find.byKey(const Key('connection-status')).evaluate().isNotEmpty) break;
       }
       expect(find.text('远程连接已停止'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('nav-settings')));
+      await tester.pumpAndSettle();
+
       await tester.enterText(find.byKey(const Key('device-name')), 'Flutter E2E 设备');
+      await tester.tap(find.byKey(const Key('proxy-enabled')));
+      await tester.pumpAndSettle();
+
       await tester.ensureVisible(find.byKey(const Key('save-settings')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('save-settings')));
@@ -47,6 +54,7 @@ void main() {
       }
       final saved = jsonDecode(await File('${work.path}/settings.json').readAsString()) as Map;
       expect(saved['deviceName'], 'Flutter E2E 设备');
+      expect(saved['proxyEnabled'], false);
       await tester.pumpWidget(const SizedBox.shrink());
       expect(await descriptor.exists(), isTrue);
       final quitApi = HttpClient()..findProxy = (_) => 'DIRECT';

@@ -21,7 +21,9 @@ pub fn http_client(settings: &Settings) -> Result<reqwest::Client> {
         .connect_timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(2)
         .user_agent(concat!("desktop-commander-rust/", env!("CARGO_PKG_VERSION")));
-    if !settings.proxy.is_empty() {
+    if !settings.proxy_enabled {
+        builder = builder.no_proxy();
+    } else if !settings.proxy.is_empty() {
         builder = builder.proxy(
             reqwest::Proxy::all(&settings.proxy)?.no_proxy(reqwest::NoProxy::from_string(&settings.no_proxy)),
         );

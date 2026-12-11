@@ -132,6 +132,25 @@ async fn quit(State(app): State<Arc<App>>) -> ApiResult {
     Ok(Json(json!({"ok": true})))
 }
 
+async fn history_list(State(app): State<Arc<App>>) -> ApiResult {
+    let mut records = crate::tools::recent(&app).await.map_err(failure)?;
+    records.reverse();
+    records.truncate(500);
+    Ok(Json(json!({"calls": records})))
+}
+
+async fn history_clear(State(app): State<Arc<App>>) -> ApiResult {
+    let _guard = app.history_lock.lock().await;
+    for name in ["history.jsonl", "history.previous.jsonl"] {
+        let p = app.dir.join(name);
+        if p.exists() {
+            tokio::fs::remove_file(&p).await.map_err(failure)?;
+        }
+    }
+    app.events.lock().await.clear();
+    Ok(Json(json!({"ok": true})))
+}
+
 pub async fn serve(app: Arc<App>) -> Result<()> {
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
@@ -148,6 +167,8 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
         .route("/servers/{id}/disconnect", post(stop_server))
         .route("/servers/{id}/logout", post(logout_server))
         .route("/settings", put(settings))
+        .route("/history", get(history_list))
+        .route("/history/clear", post(history_clear))
         .route("/logout", post(logout))
         .route("/export", post(export))
         .route("/gui", post(gui))

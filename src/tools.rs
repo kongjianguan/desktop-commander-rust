@@ -58,8 +58,23 @@ impl Tools {
             Self::dispatch(&app, name, &args).await
         }.await;
         let response = match response { Ok(value) => value, Err(error) => json!({"content":[{"type":"text","text":format!("{error:#}")}],"isError":true}) };
-        let record = json!({"timestamp":chrono::Utc::now().to_rfc3339(),"toolName":name,
-            "success":response["isError"] != true,"durationMs":started.elapsed().as_millis()});
+        let is_err = response["isError"] == true;
+        let output_text = response["content"]
+            .as_array()
+            .and_then(|items| items.first())
+            .and_then(|item| item["text"].as_str())
+            .map(|s| truncate_str(s, 4000))
+            .unwrap_or_default();
+        let record = json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "toolName": name,
+            "success": !is_err,
+            "durationMs": started.elapsed().as_millis(),
+            "args": truncate_json(&args, 2000),
+            "output": output_text,
+            "error": if is_err { Some(output_text.clone()) } else { None::<String> },
+        });
         if let Err(error) = history(&app, &record).await { tracing::error!("History write failed: {error:#}"); }
         app.event(record).await;
         response
@@ -243,6 +258,22 @@ fn directory_result(base:&Path,depth:usize) -> Result<Value> {
     }
     Ok(json!({"content":[{"type":"text","text":entries.join("\n")}],"structuredContent":{
         "filePath":base,"fileName":base.file_name().unwrap_or_default(),"fileType":"directory"}}))
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    let prefix: String = s.chars().take(max_chars).collect();
+    format!("{prefix}… (truncated)")
+}
+
+fn truncate_json(val: &Value, max_chars: usize) -> Value {
+    match serde_json::to_string_pretty(val) {
+        Ok(s) if s.chars().count() <= max_chars => val.clone(),
+        Ok(s) => Value::String(truncate_str(&s, max_chars)),
+        Err(_) => Value::Null,
+    }
 }
 
 async fn history(app: &crate::app::App, record: &Value) -> Result<()> {

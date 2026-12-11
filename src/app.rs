@@ -40,6 +40,7 @@ impl Default for RemoteServer {
 pub struct Settings {
     pub server_url: String,
     pub servers: Vec<RemoteServer>,
+    pub proxy_enabled: bool,
     pub proxy: String,
     pub no_proxy: String,
     pub device_name: String,
@@ -54,6 +55,7 @@ impl Default for Settings {
         Self {
             server_url: OFFICIAL_SERVER_URL.into(),
             servers: vec![RemoteServer::default()],
+            proxy_enabled: true,
             proxy: String::new(),
             no_proxy: "localhost,127.0.0.1,::1".into(),
             device_name: sysinfo::System::host_name().unwrap_or_else(|| "Desktop Commander".into()),
