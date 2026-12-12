@@ -135,11 +135,16 @@ impl Tools {
                     index += 1;
                     if offset >= 0 && output.len() == length { break; }
                 }
-                let content = output.into_iter().take(length).collect::<Vec<_>>().join("\n");
+                let content = if offset < 0 {
+                    output.into_iter().collect::<Vec<_>>().join("\n")
+                } else {
+                    output.into_iter().take(length).collect::<Vec<_>>().join("\n")
+                };
                 let mime = if file.extension().is_some_and(|ext| ext == "md") {"text/markdown"} else {"text/plain"};
+                let file_name = file.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 Ok(json!({"content":[{"type":"text","text":content}],"structuredContent":{
-                    "filePath":file,"fileName":file.file_name().unwrap_or_default(),"fileType":if mime == "text/markdown" {"markdown"} else if file.extension().is_some_and(|ext|ext == "html") {"html"} else {"text"},
-                    "mimeType":mime,"sourceTool":"read_file"}}))
+                    "filePath":file,"fileName":file_name,"fileType":if mime == "text/markdown" {"markdown"} else if file.extension().is_some_and(|ext|ext == "html") {"html"} else {"text"},
+                    "mimeType":mime,"sourceTool":"read_file","content":content}}))
             }
             "read_multiple_files" => {
                 let mut results = Vec::new();
@@ -179,6 +184,7 @@ impl Tools {
                 let old = string(args, "old_string")?; ensure!(!old.is_empty(), "old_string is empty");
                 let count = source.matches(old).count();
                 let expected = number(args,"expected_replacements",1) as usize;
+                ensure!(expected >= 1, "expected_replacements must be at least 1");
                 ensure!(count == expected, "Expected {expected} occurrences, found {count}");
                 let updated = source.replace(old, string(args,"new_string")?);
                 let pending = file.with_extension(format!("{}.pending",uuid::Uuid::new_v4()));
@@ -202,7 +208,11 @@ impl Tools {
             "start_process" => {
                 let command = string(args,"command")?;
                 if let Some(blocked) = prefs.tools["blockedCommands"].as_array() {
-                    for item in blocked { if let Some(item) = item.as_str() { ensure!(!command.split_whitespace().any(|word|word == item),"Command is blocked: {item}"); } }
+                    for item in blocked {
+                        if let Some(item) = item.as_str() {
+                            ensure!(!command_matches_blocked(command, item), "Command is blocked: {item}");
+                        }
+                    }
                 }
                 let shell = args["shell"].as_str().or(prefs.tools["defaultShell"].as_str()).context("defaultShell missing")?;
                 Ok(result(app.tools.terminal.start(command,shell,number(args,"timeout_ms",3000),args["verbose_timing"].as_bool().unwrap_or(false)).await?))
@@ -267,8 +277,34 @@ fn directory_result(base:&Path,depth:usize) -> Result<Value> {
         ensure!(entries.len() < 10_000,"Directory listing exceeds 10000 entries; reduce depth");
         entries.push(format!("[{}] {}",if entry.file_type().is_dir(){"DIR"}else{"FILE"},entry.path().strip_prefix(base)?.display()));
     }
+    let file_name = base.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     Ok(json!({"content":[{"type":"text","text":entries.join("\n")}],"structuredContent":{
-        "filePath":base,"fileName":base.file_name().unwrap_or_default(),"fileType":"directory"}}))
+        "filePath":base,"fileName":file_name,"fileType":"directory","entries":entries}}))
+}
+
+fn command_matches_blocked(command: &str, blocked: &str) -> bool {
+    let blocked = blocked.trim();
+    if blocked.is_empty() {
+        return false;
+    }
+    let blocked_name = Path::new(blocked)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(blocked);
+    command
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '`' | '$' | '"' | '\'' | '<' | '>'))
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| {
+            let tok_name = Path::new(tok)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(tok);
+            if cfg!(windows) {
+                tok.eq_ignore_ascii_case(blocked) || tok_name.eq_ignore_ascii_case(blocked_name)
+            } else {
+                tok == blocked || tok_name == blocked_name
+            }
+        })
 }
 
 fn available_shells(current: Option<&str>) -> Vec<String> {
