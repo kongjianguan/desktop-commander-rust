@@ -509,15 +509,23 @@ pub async fn run(command: &Command, dir: &Path) -> Result<()> {
                     if session.exists() {
                         std::fs::remove_file(session)?;
                     }
+                    let sessions_dir = dir.join("sessions");
+                    if sessions_dir.exists() {
+                        std::fs::remove_dir_all(sessions_dir)?;
+                    }
                 } else {
                     client.request(Method::POST, "logout", None).await?;
                 }
             } else {
-                // No agent owns the instance; delete only the credential file.
+                // No agent owns the instance; delete only the credential files.
                 let app = crate::app::App::load(dir.to_owned())?;
                 let session = app.dir.join("session.json");
                 if session.exists() {
                     std::fs::remove_file(session)?;
+                }
+                let sessions_dir = app.sessions_dir();
+                if sessions_dir.exists() {
+                    std::fs::remove_dir_all(sessions_dir)?;
                 }
             }
             println!("Local device session removed (server-side revocation not performed)");

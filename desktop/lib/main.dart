@@ -1,44 +1,96 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:window_manager/window_manager.dart';
 import 'api.dart';
-import 'call_time.dart';
+import 'pages/appearance_page.dart';
+import 'pages/history_page.dart';
+import 'pages/servers_page.dart';
+import 'pages/settings_page.dart';
+import 'theme/liquid_glass.dart';
 
 void main() => runApp(const CommanderApp());
 
-class CommanderApp extends StatelessWidget {
+class CommanderApp extends StatefulWidget {
   final String? descriptorPath;
   const CommanderApp({super.key, this.descriptorPath});
+
   @override
-  Widget build(BuildContext context) => MaterialApp(
-    title: 'Desktop Commander',
-    debugShowCheckedModeBanner: false,
-    theme: ThemeData(
-      colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF6366F1)),
-      scaffoldBackgroundColor: const Color(0xFFF7F8FC),
-      useMaterial3: true,
-      inputDecorationTheme: const InputDecorationTheme(
-        border: OutlineInputBorder(), isDense: true,
-        filled: true, fillColor: Colors.white,
+  State<CommanderApp> createState() => _CommanderAppState();
+}
+
+class _CommanderAppState extends State<CommanderApp> {
+  ThemeMode _themeMode = ThemeMode.system;
+  int _accentIndex = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = kAccentOptions[_accentIndex].color;
+    return MaterialApp(
+      title: 'Desktop Commander',
+      debugShowCheckedModeBanner: false,
+      themeMode: _themeMode,
+      theme: ThemeData(
+        brightness: Brightness.light,
+        colorScheme: ColorScheme.fromSeed(seedColor: accent, brightness: Brightness.light),
+        useMaterial3: true,
+        inputDecorationTheme: InputDecorationTheme(
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+          isDense: true,
+          filled: true,
+          fillColor: Colors.white.withValues(alpha: 0.78),
+        ),
       ),
-    ),
-    home: ControlPanel(descriptorPath: descriptorPath),
-  );
+      darkTheme: ThemeData(
+        brightness: Brightness.dark,
+        colorScheme: ColorScheme.fromSeed(seedColor: accent, brightness: Brightness.dark),
+        useMaterial3: true,
+        inputDecorationTheme: InputDecorationTheme(
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+          isDense: true,
+          filled: true,
+          fillColor: Colors.white.withValues(alpha: 0.08),
+        ),
+      ),
+      home: ControlPanel(
+        descriptorPath: widget.descriptorPath,
+        themeMode: _themeMode,
+        accentIndex: _accentIndex,
+        onThemeModeChanged: (m) => setState(() => _themeMode = m),
+        onAccentChanged: (i) => setState(() => _accentIndex = i),
+      ),
+    );
+  }
 }
 
 class ControlPanel extends StatefulWidget {
   final String? descriptorPath;
-  const ControlPanel({super.key, this.descriptorPath});
+  final ThemeMode themeMode;
+  final int accentIndex;
+  final ValueChanged<ThemeMode> onThemeModeChanged;
+  final ValueChanged<int> onAccentChanged;
+
+  const ControlPanel({
+    super.key,
+    this.descriptorPath,
+    required this.themeMode,
+    required this.accentIndex,
+    required this.onThemeModeChanged,
+    required this.onAccentChanged,
+  });
+
   @override
   State<ControlPanel> createState() => _ControlPanelState();
 }
 
-class _ControlPanelState extends State<ControlPanel> {
+class _ControlPanelState extends State<ControlPanel> with WindowListener {
   ControlApi? _api;
   Timer? _timer;
   Map<String, dynamic>? _snapshot;
+  List<Map<String, dynamic>> _historyCalls = const [];
+  bool _historyLoading = false;
   String? _error;
   String? _pollError;
   String? _notice;
@@ -46,9 +98,21 @@ class _ControlPanelState extends State<ControlPanel> {
   bool _polling = false;
   bool _editing = false;
   int? _focusGeneration;
+
+  int _tabIndex = 0;
+  final List<int> _navHistory = [0];
+  int _navCursor = 0;
+
+  final _search = TextEditingController();
+  final _searchFocus = FocusNode();
   final _name = TextEditingController();
   final _proxy = TextEditingController();
   final _noProxy = TextEditingController();
+  final _newServerName = TextEditingController();
+  final _newServerUrl = TextEditingController();
+  final _newServerNameFocus = FocusNode();
+
+  bool _proxyEnabled = true;
   bool _autoConnect = true;
   bool _preventSleep = false;
   bool _startAtLogin = false;
@@ -56,20 +120,53 @@ class _ControlPanelState extends State<ControlPanel> {
   @override
   void initState() {
     super.initState();
+    windowManager.addListener(this);
     _initialize();
   }
 
   Future<void> _initialize() async {
     try {
       await windowManager.ensureInitialized();
-      await windowManager.setMinimumSize(const Size(560, 560));
-      await windowManager.setSize(const Size(820, 760));
+      await windowManager.setMinimumSize(const Size(740, 560));
+      await windowManager.setSize(const Size(960, 680));
+      if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
+        try {
+          await windowManager.setTitleBarStyle(
+            TitleBarStyle.hidden,
+            windowButtonVisibility: true,
+          );
+          await windowManager.setPreventClose(true);
+        } catch (_) {}
+      }
       _api = await ControlApi.load(descriptorPath: widget.descriptorPath);
-      await _refresh();
+      await Future.wait([_refresh(), _loadHistory()]);
       _timer = Timer.periodic(const Duration(seconds: 2), (_) => _refresh());
     } catch (error) {
       if (mounted) setState(() => _error = '$error');
     }
+  }
+
+  @override
+  Future<void> onWindowClose() async {
+    try {
+      await windowManager.destroy();
+    } catch (_) {}
+    exit(0);
+  }
+
+  Future<void> _closeWindow() async {
+    try {
+      await windowManager.close();
+    } catch (_) {
+      exit(0);
+    }
+  }
+
+  Future<void> _quitAll() async {
+    if (_api != null && !_busy) {
+      await _action('/quit');
+    }
+    exit(0);
   }
 
   Future<void> _refresh() async {
@@ -80,19 +177,32 @@ class _ControlPanelState extends State<ControlPanel> {
       if (!mounted) return;
       if (_focusGeneration != data['guiGeneration']) {
         _focusGeneration = data['guiGeneration'] as int;
-        await windowManager.show();
-        await windowManager.focus();
+        try {
+          await windowManager.show();
+          await windowManager.focus();
+        } catch (_) {}
       }
       if (_snapshot == null || !_editing) {
         final settings = data['settings'] as Map<String, dynamic>;
-        _name.text = settings['deviceName'] as String;
-        _proxy.text = settings['proxy'] as String;
-        _noProxy.text = settings['noProxy'] as String;
-        _autoConnect = settings['autoConnect'] as bool;
-        _preventSleep = settings['preventSleep'] as bool;
-        _startAtLogin = settings['startAtLogin'] as bool;
+        _name.text = settings['deviceName'] as String? ?? '';
+        _proxyEnabled = settings['proxyEnabled'] as bool? ?? true;
+        _proxy.text = settings['proxy'] as String? ?? '';
+        _noProxy.text = settings['noProxy'] as String? ?? '';
+        _autoConnect = settings['autoConnect'] as bool? ?? true;
+        _preventSleep = settings['preventSleep'] as bool? ?? false;
+        _startAtLogin = settings['startAtLogin'] as bool? ?? false;
       }
-      setState(() { _snapshot = data; _pollError = null; });
+      final liveEvents = (data['events'] as List? ?? [])
+          .cast<Map<String, dynamic>>()
+          .reversed
+          .toList();
+      if (_historyCalls.isEmpty && liveEvents.isNotEmpty) {
+        _historyCalls = liveEvents;
+      }
+      setState(() {
+        _snapshot = data;
+        _pollError = null;
+      });
     } catch (error) {
       if (mounted) setState(() => _pollError = '$error');
     } finally {
@@ -100,9 +210,47 @@ class _ControlPanelState extends State<ControlPanel> {
     }
   }
 
+  Future<void> _loadHistory() async {
+    if (_api == null || _historyLoading) return;
+    setState(() => _historyLoading = true);
+    try {
+      final res = await _api!.request('GET', '/history');
+      if (!mounted) return;
+      final calls = (res['calls'] as List? ?? [])
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList();
+      setState(() => _historyCalls = calls);
+    } catch (error) {
+      if (mounted) setState(() => _error = '$error');
+    } finally {
+      if (mounted) setState(() => _historyLoading = false);
+    }
+  }
+
+  Future<void> _clearHistory() async {
+    if (_api == null || _historyLoading) return;
+    setState(() => _historyLoading = true);
+    try {
+      await _api!.request('POST', '/history/clear');
+      if (!mounted) return;
+      setState(() {
+        _historyCalls = const [];
+        _notice = '已清空调用历史';
+      });
+    } catch (error) {
+      if (mounted) setState(() => _error = '$error');
+    } finally {
+      if (mounted) setState(() => _historyLoading = false);
+    }
+  }
+
   Future<void> _action(String path) async {
     if (_busy || _api == null) return;
-    setState(() { _busy = true; _notice = null; _error = null; });
+    setState(() {
+      _busy = true;
+      _notice = null;
+      _error = null;
+    });
     try {
       final response = await _api!.request('POST', path);
       if (mounted && response['path'] != null) {
@@ -116,17 +264,17 @@ class _ControlPanelState extends State<ControlPanel> {
     }
   }
 
-  Future<void> _save() async {
-    final settings = Map<String, dynamic>.from(_snapshot!['settings'] as Map);
-    settings.addAll({'deviceName': _name.text.trim(), 'proxy': _proxy.text.trim(),
-      'noProxy': _noProxy.text.trim(), 'autoConnect': _autoConnect,
-      'preventSleep': _preventSleep, 'startAtLogin': _startAtLogin});
-    setState(() { _busy = true; _error = null; });
+  Future<void> _saveSettings(Map<String, dynamic> settings, {String notice = '设置已保存'}) async {
+    setState(() {
+      _busy = true;
+      _error = null;
+      _notice = null;
+    });
     try {
       await _api!.request('PUT', '/settings', settings);
       _editing = false;
       await _refresh();
-      if (mounted) setState(() => _notice = '设置已保存');
+      if (mounted) setState(() => _notice = notice);
     } catch (error) {
       if (mounted) setState(() => _error = '$error');
     } finally {
@@ -134,105 +282,645 @@ class _ControlPanelState extends State<ControlPanel> {
     }
   }
 
+  Future<void> _save() async {
+    if (_snapshot == null) return;
+    final settings = Map<String, dynamic>.from(_snapshot!['settings'] as Map);
+    settings.addAll({
+      'deviceName': _name.text.trim(),
+      'proxyEnabled': _proxyEnabled,
+      'proxy': _proxy.text.trim(),
+      'noProxy': _noProxy.text.trim(),
+      'autoConnect': _autoConnect,
+      'preventSleep': _preventSleep,
+      'startAtLogin': _startAtLogin,
+    });
+    await _saveSettings(settings);
+  }
+
+  Future<void> _addServer() async {
+    if (_snapshot == null || _busy) return;
+    final name = _newServerName.text.trim();
+    final url = _newServerUrl.text.trim().replaceAll(RegExp(r'/+$'), '');
+    if (name.isEmpty || url.isEmpty) {
+      setState(() => _error = '请输入服务端名称和 HTTPS 地址');
+      return;
+    }
+    final settings = Map<String, dynamic>.from(_snapshot!['settings'] as Map);
+    final servers = List<Map<String, dynamic>>.from(
+      (settings['servers'] as List? ?? []).map((e) => Map<String, dynamic>.from(e as Map)),
+    );
+    final id = 'custom-${DateTime.now().millisecondsSinceEpoch}';
+    servers.add({'id': id, 'name': name, 'url': url, 'enabled': true});
+    settings['servers'] = servers;
+    await _saveSettings(settings, notice: '已添加服务端：$name');
+    if (_error == null) {
+      _newServerName.clear();
+      _newServerUrl.clear();
+    }
+  }
+
+  Future<void> _toggleServer(String id, bool enabled) async {
+    if (_snapshot == null || _busy) return;
+    final settings = Map<String, dynamic>.from(_snapshot!['settings'] as Map);
+    final servers = List<Map<String, dynamic>>.from(
+      (settings['servers'] as List? ?? []).map((e) => Map<String, dynamic>.from(e as Map)),
+    );
+    for (final s in servers) {
+      if (s['id'] == id) s['enabled'] = enabled;
+    }
+    settings['servers'] = servers;
+    await _saveSettings(settings, notice: enabled ? '已启用服务端' : '已禁用服务端');
+  }
+
+  Future<void> _removeServer(String id) async {
+    if (_snapshot == null || _busy) return;
+    final settings = Map<String, dynamic>.from(_snapshot!['settings'] as Map);
+    final servers = List<Map<String, dynamic>>.from(
+      (settings['servers'] as List? ?? []).map((e) => Map<String, dynamic>.from(e as Map)),
+    )..removeWhere((s) => s['id'] == id);
+    settings['servers'] = servers;
+    await _saveSettings(settings, notice: '已删除服务端');
+  }
+
+  void _selectTab(int index, {bool record = true}) {
+    if (_tabIndex == index) return;
+    setState(() {
+      _tabIndex = index;
+      if (record) {
+        if (_navCursor < _navHistory.length - 1) {
+          _navHistory.removeRange(_navCursor + 1, _navHistory.length);
+        }
+        _navHistory.add(index);
+        _navCursor = _navHistory.length - 1;
+      }
+    });
+    if (index == 2) _loadHistory();
+  }
+
+  void _goBack() {
+    if (_navCursor <= 0) return;
+    setState(() {
+      _navCursor--;
+      _tabIndex = _navHistory[_navCursor];
+    });
+  }
+
+  void _goForward() {
+    if (_navCursor >= _navHistory.length - 1) return;
+    setState(() {
+      _navCursor++;
+      _tabIndex = _navHistory[_navCursor];
+    });
+  }
+
+  void _focusAddServer() {
+    _selectTab(0);
+    Future.microtask(() => _newServerNameFocus.requestFocus());
+  }
+
   @override
   void dispose() {
-    _timer?.cancel(); _api?.close();
-    _name.dispose(); _proxy.dispose(); _noProxy.dispose();
+    windowManager.removeListener(this);
+    _timer?.cancel();
+    _api?.close();
+    _search.dispose();
+    _searchFocus.dispose();
+    _name.dispose();
+    _proxy.dispose();
+    _noProxy.dispose();
+    _newServerName.dispose();
+    _newServerUrl.dispose();
+    _newServerNameFocus.dispose();
     super.dispose();
   }
 
-  Widget _card(Widget child) => Card(
-    elevation: 0, color: Colors.white, margin: const EdgeInsets.only(bottom: 16),
-    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16),
-      side: const BorderSide(color: Color(0xFFE5E7F0))),
-    child: Padding(padding: const EdgeInsets.all(22), child: child),
-  );
-
   @override
   Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final palette = GlassPalette(
+      isDark: isDark,
+      accent: kAccentOptions[widget.accentIndex].color,
+    );
+
     final status = _snapshot?['status'] as Map<String, dynamic>?;
-    final state = status?['state'] as String?;
-    final online = state == 'online';
-    final labels = {'online': '远程连接正常', 'connecting': '正在连接',
-      'authorizing': '等待设备授权', 'reconnecting': '正在重新连接',
-      'error': '连接发生错误', 'stopped': '远程连接已停止'};
-    final events = (_snapshot?['events'] as List? ?? []).reversed.take(30).toList();
+    final online = status?['state'] == 'online';
+    final deviceLabel = _name.text.trim().isNotEmpty ? _name.text.trim() : 'Desktop Commander';
     final error = _error ?? _pollError;
-    return Scaffold(
-      appBar: AppBar(title: const Text('Desktop Commander'),
-        backgroundColor: Colors.transparent,
-        actions: [Padding(padding: const EdgeInsets.only(right: 24),
-          child: Center(child: Text('版本 ${_snapshot?['version'] ?? '—'}')))]),
-      body: Align(alignment: Alignment.topCenter,
-        child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 900),
-          child: ListView(padding: const EdgeInsets.all(24), children: [
-            _card(Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Row(children: [Icon(online ? Icons.cloud_done_outlined : Icons.cloud_off_outlined,
-                size: 32, color: online ? const Color(0xFF047857) : const Color(0xFF6366F1)),
-                const SizedBox(width: 14), Expanded(child: Text(labels[state] ?? '正在读取状态',
-                  key: const Key('connection-status'), style: Theme.of(context).textTheme.titleLarge)),
-                if (_busy) const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2))]),
-              const SizedBox(height: 12),
-              SelectableText(status?['detail'] as String? ?? '正在连接本机管理接口'),
-              if ((status?['deviceId'] as String? ?? '').isNotEmpty) ...[
-                const SizedBox(height: 10), SelectableText('设备编号：${status!['deviceId']}')],
-              const SizedBox(height: 18),
-              Wrap(spacing: 12, runSpacing: 12, children: [
-                FilledButton.icon(key: const Key('connect'), onPressed: _busy || _api == null || online ? null : () => _action('/connect'),
-                  icon: const Icon(Icons.play_arrow), label: const Text('连接远程服务')),
-                OutlinedButton.icon(key: const Key('disconnect'), onPressed: _busy || _api == null ? null : () => _action('/disconnect'),
-                  icon: const Icon(Icons.pause), label: const Text('停止远程连接')),
-                TextButton(onPressed: _busy || _api == null ? null : () => _action('/export'), child: const Text('导出诊断文件')),
-              ]),
-              if ((status?['verificationUri'] as String? ?? '').isNotEmpty) ...[
-                const Divider(height: 32), Text('请在浏览器确认验证码：${status!['userCode']}', style: Theme.of(context).textTheme.titleMedium),
-                const SizedBox(height: 10), SelectableText(status['verificationUri'] as String),
-                TextButton.icon(onPressed: () => Clipboard.setData(ClipboardData(text: status['verificationUri'] as String)),
-                  icon: const Icon(Icons.copy), label: const Text('复制授权链接')),
+
+    const titles = ['概览与服务端', '连接与代理', '调用历史', '外观与快捷键'];
+    final useMeta = Platform.isMacOS;
+    final bindings = <ShortcutActivator, VoidCallback>{
+      SingleActivator(LogicalKeyboardKey.digit1, meta: useMeta, control: !useMeta): () => _selectTab(0),
+      SingleActivator(LogicalKeyboardKey.digit2, meta: useMeta, control: !useMeta): () => _selectTab(1),
+      SingleActivator(LogicalKeyboardKey.digit3, meta: useMeta, control: !useMeta): () => _selectTab(2),
+      SingleActivator(LogicalKeyboardKey.digit4, meta: useMeta, control: !useMeta): () => _selectTab(3),
+      SingleActivator(LogicalKeyboardKey.comma, meta: useMeta, control: !useMeta): () => _selectTab(1),
+      SingleActivator(LogicalKeyboardKey.keyN, meta: useMeta, control: !useMeta): _focusAddServer,
+      SingleActivator(LogicalKeyboardKey.keyR, meta: useMeta, control: !useMeta): () {
+        _refresh();
+        _loadHistory();
+      },
+      SingleActivator(LogicalKeyboardKey.keyS, meta: useMeta, control: !useMeta): _save,
+      SingleActivator(LogicalKeyboardKey.keyF, meta: useMeta, control: !useMeta): () => _searchFocus.requestFocus(),
+      SingleActivator(LogicalKeyboardKey.keyE, meta: useMeta, control: !useMeta): () => _action('/export'),
+      SingleActivator(LogicalKeyboardKey.keyW, meta: useMeta, control: !useMeta): _closeWindow,
+      SingleActivator(LogicalKeyboardKey.keyQ, meta: useMeta, control: !useMeta): _quitAll,
+    };
+
+    final content = CallbackShortcuts(
+      bindings: bindings,
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          backgroundColor: Colors.transparent,
+          body: Container(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [palette.windowBgTop, palette.windowBgBottom],
+              ),
+            ),
+            child: Row(
+              children: [
+                _buildSidebar(palette, deviceLabel, online),
+                Expanded(
+                  child: Column(
+                    children: [
+                      _buildHeader(palette, titles[_tabIndex]),
+                      if (error != null)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+                          child: LiquidGlassCard(
+                            palette: palette,
+                            margin: EdgeInsets.zero,
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                            tint: palette.danger.withValues(alpha: 0.14),
+                            child: Row(
+                              children: [
+                                Icon(Icons.error_outline_rounded, size: 18, color: palette.danger),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: SelectableText(
+                                    error,
+                                    style: TextStyle(fontSize: 13, color: palette.danger),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      if (_notice != null)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+                          child: LiquidGlassCard(
+                            palette: palette,
+                            margin: EdgeInsets.zero,
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                            tint: palette.online.withValues(alpha: 0.14),
+                            child: Row(
+                              children: [
+                                Icon(Icons.check_circle_outline_rounded, size: 18, color: palette.online),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: SelectableText(
+                                    _notice!,
+                                    style: TextStyle(fontSize: 13, color: palette.textPrimary),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      Expanded(
+                        child: IndexedStack(
+                          index: _tabIndex,
+                          children: [
+                            ServersPage(
+                              palette: palette,
+                              snapshot: _snapshot,
+                              busy: _busy,
+                              hasApi: _api != null,
+                              searchQuery: _search.text,
+                              newServerName: _newServerName,
+                              newServerUrl: _newServerUrl,
+                              newServerNameFocus: _newServerNameFocus,
+                              onAction: _action,
+                              onAddServer: _addServer,
+                              onToggleServer: _toggleServer,
+                              onRemoveServer: _removeServer,
+                              onCopied: (m) => setState(() => _notice = m),
+                            ),
+                            SettingsPage(
+                              palette: palette,
+                              busy: _busy,
+                              hasApi: _api != null,
+                              deviceName: _name,
+                              proxy: _proxy,
+                              noProxy: _noProxy,
+                              proxyEnabled: _proxyEnabled,
+                              autoConnect: _autoConnect,
+                              startAtLogin: _startAtLogin,
+                              preventSleep: _preventSleep,
+                              onMarkEditing: () => _editing = true,
+                              onProxyEnabledChanged: (v) => setState(() {
+                                _proxyEnabled = v;
+                                _editing = true;
+                              }),
+                              onAutoConnectChanged: (v) => setState(() {
+                                _autoConnect = v;
+                                _editing = true;
+                              }),
+                              onStartAtLoginChanged: (v) => setState(() {
+                                _startAtLogin = v;
+                                _editing = true;
+                              }),
+                              onPreventSleepChanged: (v) => setState(() {
+                                _preventSleep = v;
+                                _editing = true;
+                              }),
+                              onSave: _save,
+                              onLogoutAll: () => _action('/logout'),
+                            ),
+                            HistoryPage(
+                              palette: palette,
+                              calls: _historyCalls,
+                              searchQuery: _search.text,
+                              loading: _historyLoading,
+                              onRefresh: _loadHistory,
+                              onClear: _clearHistory,
+                              onCopied: (m) => setState(() => _notice = m),
+                            ),
+                            AppearancePage(
+                              palette: palette,
+                              themeMode: widget.themeMode,
+                              accentIndex: widget.accentIndex,
+                              onThemeModeChanged: widget.onThemeModeChanged,
+                              onAccentChanged: widget.onAccentChanged,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ],
-            ])),
-            if (error != null) Padding(padding: const EdgeInsets.only(bottom: 16),
-              child: Semantics(liveRegion: true, child: SelectableText(error, style: TextStyle(color: Theme.of(context).colorScheme.error)))),
-            if (_notice != null) Padding(padding: const EdgeInsets.only(bottom: 16),
-              child: Semantics(liveRegion: true, child: SelectableText(_notice!))),
-            if (_snapshot != null) _card(Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text('连接设置', style: Theme.of(context).textTheme.titleMedium),
-              const SizedBox(height: 20),
-              TextField(key: const Key('device-name'), controller: _name, onChanged: (_) => _editing = true,
-                decoration: const InputDecoration(labelText: '设备名称')),
-              const SizedBox(height: 16),
-              TextField(controller: _proxy, onChanged: (_) => _editing = true,
-                decoration: const InputDecoration(labelText: '代理地址', helperText: '留空时读取 HTTP_PROXY、HTTPS_PROXY 等环境变量')),
-              const SizedBox(height: 16),
-              TextField(controller: _noProxy, onChanged: (_) => _editing = true,
-                decoration: const InputDecoration(labelText: '无需代理的地址')),
-              const SizedBox(height: 12),
-              SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('启动后连接远程服务'), value: _autoConnect,
-                onChanged: _busy ? null : (value) => setState(() { _autoConnect = value; _editing = true; })),
-              SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('登录系统后启动'), value: _startAtLogin,
-                onChanged: _busy ? null : (value) => setState(() { _startAtLogin = value; _editing = true; })),
-              SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('连接期间阻止系统睡眠'), value: _preventSleep,
-                onChanged: _busy ? null : (value) => setState(() { _preventSleep = value; _editing = true; })),
-              const SizedBox(height: 12),
-              Wrap(spacing: 12, children: [FilledButton(key: const Key('save-settings'), onPressed: _busy ? null : _save, child: const Text('保存设置')),
-                TextButton(onPressed: _busy ? null : () => _action('/logout'), child: const Text('退出当前账号'))]),
-            ])),
-            _card(Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text('近期调用', style: Theme.of(context).textTheme.titleMedium), const SizedBox(height: 12),
-              if (events.isEmpty) const Text('暂无工具调用'),
-              ...events.map((dynamic value) { final event = value as Map;
-                return ListTile(contentPadding: EdgeInsets.zero,
-                  leading: Icon(event['success'] == true ? Icons.check_circle_outline : Icons.error_outline),
-                  title: Text(event['toolName'] as String),
-                  subtitle: Text('完成于 ${formatCallTime(event['timestamp'] as String)}'),
-                  trailing: Text('${event['durationMs']} ms')); }),
-            ])),
-            const Text('关闭管理窗口后，远程连接继续运行。通过状态栏菜单可以再次打开窗口。'),
-            const SizedBox(height: 16),
-            Align(alignment: Alignment.centerLeft, child: TextButton(
-              onPressed: _busy || _api == null ? null : () async { await _action('/quit'); exit(0); },
-              child: const Text('退出整个程序'))),
-          ]))),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    if (!Platform.isMacOS) return content;
+
+    return PlatformMenuBar(
+      menus: [
+        PlatformMenu(
+          label: 'Desktop Commander',
+          menus: [
+            PlatformMenuItem(
+              label: '连接与代理设置…',
+              shortcut: const SingleActivator(LogicalKeyboardKey.comma, meta: true),
+              onSelected: () => _selectTab(1),
+            ),
+            PlatformMenuItem(
+              label: '关闭窗口（隐藏到菜单栏）',
+              shortcut: const SingleActivator(LogicalKeyboardKey.keyW, meta: true),
+              onSelected: _closeWindow,
+            ),
+            PlatformMenuItem(
+              label: '退出 Desktop Commander',
+              shortcut: const SingleActivator(LogicalKeyboardKey.keyQ, meta: true),
+              onSelected: _quitAll,
+            ),
+          ],
+        ),
+        PlatformMenu(
+          label: '操作',
+          menus: [
+            PlatformMenuItem(
+              label: '添加自定义服务端',
+              shortcut: const SingleActivator(LogicalKeyboardKey.keyN, meta: true),
+              onSelected: _focusAddServer,
+            ),
+            PlatformMenuItem(
+              label: '刷新状态与历史',
+              shortcut: const SingleActivator(LogicalKeyboardKey.keyR, meta: true),
+              onSelected: () {
+                _refresh();
+                _loadHistory();
+              },
+            ),
+            PlatformMenuItem(
+              label: '保存设置',
+              shortcut: const SingleActivator(LogicalKeyboardKey.keyS, meta: true),
+              onSelected: _save,
+            ),
+            PlatformMenuItem(
+              label: '导出诊断文件',
+              shortcut: const SingleActivator(LogicalKeyboardKey.keyE, meta: true),
+              onSelected: () => _action('/export'),
+            ),
+          ],
+        ),
+        PlatformMenu(
+          label: '视图',
+          menus: [
+            PlatformMenuItem(
+              label: '概览与服务端',
+              shortcut: const SingleActivator(LogicalKeyboardKey.digit1, meta: true),
+              onSelected: () => _selectTab(0),
+            ),
+            PlatformMenuItem(
+              label: '连接与代理',
+              shortcut: const SingleActivator(LogicalKeyboardKey.digit2, meta: true),
+              onSelected: () => _selectTab(1),
+            ),
+            PlatformMenuItem(
+              label: '调用历史',
+              shortcut: const SingleActivator(LogicalKeyboardKey.digit3, meta: true),
+              onSelected: () => _selectTab(2),
+            ),
+            PlatformMenuItem(
+              label: '外观与快捷键',
+              shortcut: const SingleActivator(LogicalKeyboardKey.digit4, meta: true),
+              onSelected: () => _selectTab(3),
+            ),
+          ],
+        ),
+      ],
+      child: content,
+    );
+  }
+
+  Widget _buildSidebar(GlassPalette palette, String deviceLabel, bool online) {
+    final navItems = [
+      (0, '概览与服务端', Icons.hub_outlined, const Key('nav-servers')),
+      (1, '连接与代理', Icons.tune_rounded, const Key('nav-settings')),
+      (2, '调用历史', Icons.history_rounded, const Key('nav-history')),
+      (3, '外观与快捷键', Icons.palette_outlined, const Key('nav-appearance')),
+    ];
+
+    return ClipRect(
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
+        child: Container(
+          width: 232,
+          decoration: BoxDecoration(
+            color: palette.sidebarBg,
+            border: Border(right: BorderSide(color: palette.outerHairline, width: 0.8)),
+          ),
+          child: Column(
+            children: [
+              DragToMoveArea(
+                child: SizedBox(height: Platform.isMacOS ? 38 : 14, width: double.infinity),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Container(
+                  height: 34,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  decoration: BoxDecoration(
+                    color: palette.isDark
+                        ? Colors.white.withValues(alpha: 0.08)
+                        : Colors.black.withValues(alpha: 0.05),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: palette.divider),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(Icons.search_rounded, size: 16, color: palette.textSecondary),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: TextField(
+                          key: const Key('global-search'),
+                          controller: _search,
+                          focusNode: _searchFocus,
+                          onChanged: (_) => setState(() {}),
+                          style: TextStyle(fontSize: 13, color: palette.textPrimary),
+                          decoration: InputDecoration(
+                            hintText: '搜索 (⌘F)',
+                            hintStyle: TextStyle(fontSize: 13, color: palette.textSecondary),
+                            border: InputBorder.none,
+                            isDense: true,
+                            filled: false,
+                            contentPadding: EdgeInsets.zero,
+                          ),
+                        ),
+                      ),
+                      if (_search.text.isNotEmpty)
+                        GestureDetector(
+                          onTap: () => setState(() => _search.clear()),
+                          child: Icon(Icons.close_rounded, size: 14, color: palette.textSecondary),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: LinearGradient(
+                          colors: [palette.accent, palette.accent.withValues(alpha: 0.6)],
+                        ),
+                      ),
+                      child: Icon(
+                        online ? Icons.terminal_rounded : Icons.desktop_mac_rounded,
+                        color: Colors.white,
+                        size: 18,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            deviceLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontWeight: FontWeight.w600,
+                              fontSize: 13.5,
+                              color: palette.textPrimary,
+                            ),
+                          ),
+                          Text(
+                            'v${_snapshot?['version'] ?? '—'} · ${online ? '在线' : '待机'}',
+                            style: TextStyle(fontSize: 11.5, color: palette.textSecondary),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+              Expanded(
+                child: ListView(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  children: navItems.map((item) {
+                    final (idx, label, icon, key) = item;
+                    final selected = _tabIndex == idx;
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 3),
+                      child: InkWell(
+                        key: key,
+                        borderRadius: BorderRadius.circular(10),
+                        onTap: () => _selectTab(idx),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: selected ? palette.accent : Colors.transparent,
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 24,
+                                height: 24,
+                                decoration: BoxDecoration(
+                                  color: selected
+                                      ? Colors.white.withValues(alpha: 0.22)
+                                      : palette.accent.withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Icon(
+                                  icon,
+                                  size: 15,
+                                  color: selected ? Colors.white : palette.accent,
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  label,
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                                    color: selected ? Colors.white : palette.textPrimary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 6, 12, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      '关闭窗口后从 Dock 隐藏，后台保活',
+                      style: TextStyle(fontSize: 11, color: palette.textSecondary),
+                    ),
+                    const SizedBox(height: 6),
+                    TextButton.icon(
+                      onPressed: _busy || _api == null ? null : _quitAll,
+                      style: TextButton.styleFrom(
+                        foregroundColor: palette.textSecondary,
+                        alignment: Alignment.centerLeft,
+                      ),
+                      icon: const Icon(Icons.power_settings_new_rounded, size: 15),
+                      label: const Text('退出整个程序 (⌘Q)', style: TextStyle(fontSize: 12)),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHeader(GlassPalette palette, String title) {
+    return DragToMoveArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 14, 20, 10),
+        child: Row(
+          children: [
+            LiquidCapsule(
+              palette: palette,
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  InkWell(
+                    onTap: _navCursor > 0 ? _goBack : null,
+                    borderRadius: BorderRadius.circular(999),
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: Icon(
+                        Icons.chevron_left_rounded,
+                        size: 18,
+                        color: _navCursor > 0 ? palette.textPrimary : palette.textSecondary.withValues(alpha: 0.4),
+                      ),
+                    ),
+                  ),
+                  Container(width: 1, height: 14, color: palette.divider),
+                  InkWell(
+                    onTap: _navCursor < _navHistory.length - 1 ? _goForward : null,
+                    borderRadius: BorderRadius.circular(999),
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: Icon(
+                        Icons.chevron_right_rounded,
+                        size: 18,
+                        color: _navCursor < _navHistory.length - 1
+                            ? palette.textPrimary
+                            : palette.textSecondary.withValues(alpha: 0.4),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 12),
+            Text(
+              title,
+              style: TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w600,
+                color: palette.textPrimary,
+              ),
+            ),
+            const Spacer(),
+            if (_busy)
+              const Padding(
+                padding: EdgeInsets.only(right: 10),
+                child: SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
+              ),
+            LiquidCapsule(
+              palette: palette,
+              onTap: () {
+                _refresh();
+                _loadHistory();
+              },
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.refresh_rounded, size: 15, color: palette.textPrimary),
+                  const SizedBox(width: 5),
+                  Text('刷新', style: TextStyle(fontSize: 12.5, color: palette.textPrimary)),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
