@@ -34,6 +34,7 @@ pub fn http_client(settings: &Settings) -> Result<reqwest::Client> {
 struct Cloud {
     app: Arc<App>,
     server: RemoteServer,
+    cancel: CancellationToken,
     client: reqwest::Client,
     url: String,
     key: String,
@@ -203,7 +204,7 @@ impl Cloud {
         let response = match name {
             "ping" => crate::tools::text(format!("pong {} ({})", self.now(), self.server.name)),
             "shutdown" => {
-                self.app.shutdown.cancel();
+                self.cancel.cancel();
                 crate::tools::text("Shutdown requested")
             }
             _ => crate::tools::Tools::call(self.app.clone(), name, args).await,
@@ -391,9 +392,10 @@ pub async fn run_server(app: Arc<App>, server: RemoteServer, cancel: Cancellatio
         .get_session(&server.id)
         .await
         .context("Session missing")?;
-    let cloud = Arc::new(Cloud {
+    let mut cloud = Cloud {
         app: app.clone(),
         server: server.clone(),
+        cancel: cancel.clone(),
         client,
         url: crate::tools::string(&info, "supabaseUrl")?
             .trim_end_matches('/')
@@ -402,39 +404,76 @@ pub async fn run_server(app: Arc<App>, server: RemoteServer, cancel: Cancellatio
         user: String::new(),
         offset: AtomicI64::new(0),
         next_refresh: tokio::sync::Mutex::new(Instant::now() + Duration::from_secs(45 * 60)),
-    });
-    if restored {
-        cloud.refresh().await?;
-    }
-    let user = match cloud.request(reqwest::Method::GET, "/auth/v1/user", None).await {
-        Ok(user) => user,
-        Err(error)
-            if error
-                .downcast_ref::<reqwest::Error>()
-                .is_some_and(|e| e.status() == Some(reqwest::StatusCode::UNAUTHORIZED)) =>
-        {
-            cloud.refresh().await?;
-            cloud.request(reqwest::Method::GET, "/auth/v1/user", None).await?
-        }
-        Err(error) => return Err(error),
     };
-    let user_id = crate::tools::string(&user, "id")?.to_owned();
-    let mut cloud = Arc::try_unwrap(cloud).map_err(|_| anyhow::anyhow!("Unexpected cloud reference"))?;
-    cloud.user = user_id;
+    let is_fatal_client_error = |error: &anyhow::Error| {
+        error
+            .downcast_ref::<reqwest::Error>()
+            .and_then(|e| e.status())
+            .is_some_and(|status| status.is_client_error() && status.as_u16() != 429)
+    };
+    let mut init_attempt = 0u32;
+    let mut refreshed = !restored;
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        let step: Result<()> = async {
+            if !refreshed {
+                cloud.refresh().await?;
+                refreshed = true;
+            }
+            let user = match cloud.request(reqwest::Method::GET, "/auth/v1/user", None).await {
+                Ok(user) => user,
+                Err(error)
+                    if error
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(|e| e.status() == Some(reqwest::StatusCode::UNAUTHORIZED)) =>
+                {
+                    cloud.refresh().await?;
+                    cloud.request(reqwest::Method::GET, "/auth/v1/user", None).await?
+                }
+                Err(error) => return Err(error),
+            };
+            cloud.user = crate::tools::string(&user, "id")?.to_owned();
+            let rows = cloud
+                .request(
+                    reqwest::Method::GET,
+                    &format!("/rest/v1/mcp_devices?id=eq.{}&select=id", session.device_id),
+                    None,
+                )
+                .await?;
+            ensure!(
+                rows.as_array().is_some_and(|rows| !rows.is_empty()),
+                "Authorized device no longer exists; authorize again"
+            );
+            app.set_server_device_id(&server, session.device_id.clone()).await;
+            cloud.device(false).await?;
+            Ok(())
+        }
+        .await;
+        match step {
+            Ok(()) => break,
+            Err(error) => {
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                if is_fatal_client_error(&error)
+                    || error.to_string().contains("Authorized device no longer exists")
+                {
+                    return Err(error);
+                }
+                init_attempt += 1;
+                app.server_state(&server, "reconnecting", format!("初始化连接失败：{error:#}"))
+                    .await;
+                let delay = (1u64 << init_attempt.min(5)).min(30);
+                tokio::select! {
+                    _ = cancel.cancelled() => return Ok(()),
+                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                }
+            }
+        }
+    }
     let cloud = Arc::new(cloud);
-    let rows = cloud
-        .request(
-            reqwest::Method::GET,
-            &format!("/rest/v1/mcp_devices?id=eq.{}&select=id", session.device_id),
-            None,
-        )
-        .await?;
-    ensure!(
-        rows.as_array().is_some_and(|rows| !rows.is_empty()),
-        "Authorized device no longer exists; authorize again"
-    );
-    app.set_server_device_id(&server, session.device_id).await;
-    cloud.device(false).await?;
     let sleep_guard = crate::platform::SleepGuard::new(settings.prevent_sleep)?;
     attempt = 0;
     while !cancel.is_cancelled() {

@@ -97,9 +97,17 @@ impl SleepGuard {
         #[cfg(target_os="macos")]
         let child = Command::new("/usr/bin/caffeinate").args(["-i","-w",&std::process::id().to_string()]).spawn()?;
         #[cfg(target_os="linux")]
-        let child = Command::new("systemd-inhibit").args(["--what=sleep","--why=Desktop Commander remote connection","--mode=block","sleep","infinity"]).spawn()?;
-        #[cfg(any(target_os="macos",target_os="linux"))]
+        let child = match Command::new("systemd-inhibit").args(["--what=sleep","--why=Desktop Commander remote connection","--mode=block","sleep","infinity"]).spawn() {
+            Ok(child) => Some(child),
+            Err(error) => {
+                tracing::warn!("Sleep inhibition unavailable on this Linux environment (systemd-inhibit failed): {error}");
+                None
+            }
+        };
+        #[cfg(target_os="macos")]
         return Ok(Self {child:Some(child)});
+        #[cfg(target_os="linux")]
+        return Ok(Self {child});
         #[cfg(target_os="android")]
         anyhow::bail!("Android sleep prevention is managed by Termux; use termux-wake-lock outside Desktop Commander");
         #[cfg(not(any(windows,target_os="macos",target_os="linux",target_os="android")))]

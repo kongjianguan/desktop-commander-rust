@@ -62,6 +62,14 @@ enum SettingsAction {
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(windows, feature = "tray"))]
+    if std::env::args_os().len() > 1 {
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(
+                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    }
     tracing_subscriber::fmt().with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
     let cli = Cli::parse();

@@ -25,9 +25,12 @@ pub async fn invoke(app: &Arc<crate::app::App>, name: &str, args: &Value) -> Res
             }
         }
     }
-    let mut child = tokio::process::Command::new(std::env::current_exe()?).arg("document-worker")
+    let mut worker_cmd = tokio::process::Command::new(std::env::current_exe()?);
+    worker_cmd.arg("document-worker")
         .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
-        .kill_on_drop(true).spawn()?;
+        .kill_on_drop(true);
+    #[cfg(windows)] { worker_cmd.creation_flags(0x08000000); }
+    let mut child = worker_cmd.spawn()?;
     let mut stdin = child.stdin.take().context("Document worker stdin missing")?;
     stdin.write_all(serde_json::to_string(&json!({"name":name,"args":args,"tools":tools,"work":temp.path()}))?.as_bytes()).await?;
     drop(stdin);
@@ -188,20 +191,32 @@ fn excel(name: &str,args: &Value,path: &Path) -> Result<Value> {
     }
     if name == "write_file" {
         let content: Value = serde_json::from_str(crate::tools::string(args,"content")?)?;
-        let sheets = if content.is_array() { vec![("Sheet1".to_owned(),content)] } else {
+        let is_new = args["mode"] != "append";
+        let sheets: Vec<(String, Value)> = if content.is_array() { vec![("Sheet1".to_owned(),content)] } else {
             content.as_object().context("Expected 2D array or sheet map")?.iter().map(|(k,v)|(k.clone(),v.clone())).collect()
         };
+        let has_sheet1 = sheets.iter().any(|(k, _)| k == "Sheet1");
         for (name,data) in sheets {
             if book.get_sheet_by_name(&name).is_none() { book.new_sheet(&name).map_err(anyhow::Error::msg)?; }
             let sheet = book.get_sheet_by_name_mut(&name).context("Sheet missing")?;
             let row = if args["mode"] == "append" {sheet.get_highest_row()+1} else {1};
             write_cells(sheet,&data,1,row)?;
         }
+        if is_new && !has_sheet1 && book.get_sheet_collection().len() > 1 {
+            let _ = book.remove_sheet_by_name("Sheet1");
+        }
     } else {
         let range = args["range"].as_str().unwrap_or("");
         let (embedded, cells) = range.rsplit_once('!').map(|(s,r)|(Some(s.trim_matches('\'').replace("''","'")),r)).unwrap_or((None,range));
-        let sheet_name = args["sheet"].as_str().map(str::to_owned).or(embedded)
+        let mut sheet_name = args["sheet"].as_str().map(str::to_owned).or(embedded)
             .unwrap_or_else(||book.get_sheet(&0).expect("Workbook is empty").get_name().to_owned());
+        if book.get_sheet_by_name(&sheet_name).is_none() {
+            if let Ok(idx) = sheet_name.parse::<usize>() {
+                if let Some(s) = book.get_sheet(&idx) {
+                    sheet_name = s.get_name().to_owned();
+                }
+            }
+        }
         if name == "edit_block" && book.get_sheet_by_name(&sheet_name).is_none() { book.new_sheet(&sheet_name).map_err(anyhow::Error::msg)?; }
         let sheet = book.get_sheet_by_name_mut(&sheet_name).context("Unknown worksheet")?;
         let mut start_col = 1; let mut start_row = 1; let mut end_col = sheet.get_highest_column().max(1); let mut end_row = sheet.get_highest_row().max(1);
@@ -243,6 +258,10 @@ fn create_pdf(markdown: &str,options: &Value,output: &Path,work: &Path) -> Resul
     let resources = crate::platform::resources()?;
     let source = work.join(format!("{}.md",uuid::Uuid::new_v4())); std::fs::write(&source,markdown)?;
     let mut command = std::process::Command::new(crate::platform::bundled("typst")?);
+    #[cfg(windows)] {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
     command.arg("compile").arg("--root").arg(work.parent().context("Work parent missing")?)
         .arg("--font-path").arg(resources.join("fonts"));
     command.arg("--input").arg(format!("source={}",source.file_name().context("Markdown filename missing")?.to_string_lossy()));

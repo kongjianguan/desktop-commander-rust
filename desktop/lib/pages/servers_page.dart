@@ -58,6 +58,13 @@ class ServersPage extends StatelessWidget {
     };
 
     final allServers = (snapshot?['servers'] as List? ?? []).cast<Map<String, dynamic>>();
+    final enabledServers = allServers.where((s) => s['enabled'] as bool? ?? true).toList();
+    final allEnabledOnlineOrConnecting = allServers.isEmpty
+        ? online
+        : enabledServers.every((s) {
+            final st = s['state'] as String? ?? 'stopped';
+            return st == 'online' || st == 'connecting';
+          });
     final q = searchQuery.trim().toLowerCase();
     final servers = q.isEmpty
         ? allServers
@@ -153,7 +160,9 @@ class ServersPage extends StatelessWidget {
                 children: [
                   FilledButton.icon(
                     key: const Key('connect'),
-                    onPressed: busy || !hasApi || online ? null : () => onAction('/connect'),
+                    onPressed: busy || !hasApi || allEnabledOnlineOrConnecting
+                        ? null
+                        : () => onAction('/connect'),
                     icon: const Icon(Icons.play_arrow_rounded, size: 18),
                     label: const Text('连接全部'),
                   ),

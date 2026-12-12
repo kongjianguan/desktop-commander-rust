@@ -168,7 +168,7 @@ class _HistoryPageState extends State<HistoryPage> {
                                             Text(
                                               compact.isNotEmpty
                                                   ? compact
-                                                  : formatCallTime(item['timestamp'] as String? ?? ''),
+                                                  : formatCallTime(item['timestamp']?.toString() ?? ''),
                                               maxLines: 1,
                                               overflow: TextOverflow.ellipsis,
                                               style: TextStyle(fontSize: 11.5, color: p.textSecondary),
@@ -263,7 +263,7 @@ class _HistoryPageState extends State<HistoryPage> {
         ),
         const SizedBox(height: 6),
         SelectableText(
-          '时间：${formatCallTime(call['timestamp'] as String? ?? '')}'
+          '时间：${formatCallTime(call['timestamp']?.toString() ?? '')}'
           '${call['id'] != null ? '  ·  ID: ${call['id']}' : ''}',
           style: TextStyle(fontSize: 12, color: p.textSecondary),
         ),

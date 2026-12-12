@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui';
 import 'package:flutter/material.dart';
@@ -24,6 +25,72 @@ class CommanderApp extends StatefulWidget {
 class _CommanderAppState extends State<CommanderApp> {
   ThemeMode _themeMode = ThemeMode.system;
   int _accentIndex = 0;
+  bool _prefsDirty = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadUiPrefs();
+  }
+
+  File? _resolveUiPrefsFile() {
+    final desc = widget.descriptorPath ?? Platform.environment['DC_DESCRIPTOR'];
+    if (desc != null && desc.trim().isNotEmpty) {
+      final dir = File(desc).parent;
+      return File('${dir.path}${Platform.pathSeparator}ui_prefs.json');
+    }
+    final home = Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'];
+    if (home != null && home.trim().isNotEmpty) {
+      return File(
+        '$home${Platform.pathSeparator}.desktop-commander${Platform.pathSeparator}ui_prefs.json',
+      );
+    }
+    return null;
+  }
+
+  ThemeMode _parseThemeMode(Object? raw) {
+    switch (raw) {
+      case 'light':
+        return ThemeMode.light;
+      case 'dark':
+        return ThemeMode.dark;
+      default:
+        return ThemeMode.system;
+    }
+  }
+
+  Future<void> _loadUiPrefs() async {
+    try {
+      final file = _resolveUiPrefsFile();
+      if (file == null || !await file.exists()) return;
+      final decoded = jsonDecode(await file.readAsString());
+      if (decoded is! Map) return;
+      final mode = _parseThemeMode(decoded['themeMode']);
+      final rawAccent = decoded['accentIndex'];
+      final accent = rawAccent is int
+          ? rawAccent.clamp(0, kAccentOptions.length - 1)
+          : 0;
+      if (!mounted || _prefsDirty) return;
+      setState(() {
+        _themeMode = mode;
+        _accentIndex = accent;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _saveUiPrefs(ThemeMode mode, int accentIndex) async {
+    try {
+      final file = _resolveUiPrefsFile();
+      if (file == null) return;
+      await file.parent.create(recursive: true);
+      await file.writeAsString(
+        jsonEncode({
+          'themeMode': mode.name,
+          'accentIndex': accentIndex,
+        }),
+      );
+    } catch (_) {}
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -58,8 +125,17 @@ class _CommanderAppState extends State<CommanderApp> {
         descriptorPath: widget.descriptorPath,
         themeMode: _themeMode,
         accentIndex: _accentIndex,
-        onThemeModeChanged: (m) => setState(() => _themeMode = m),
-        onAccentChanged: (i) => setState(() => _accentIndex = i),
+        onThemeModeChanged: (m) {
+          _prefsDirty = true;
+          setState(() => _themeMode = m);
+          _saveUiPrefs(m, _accentIndex);
+        },
+        onAccentChanged: (i) {
+          final clamped = i.clamp(0, kAccentOptions.length - 1);
+          _prefsDirty = true;
+          setState(() => _accentIndex = clamped);
+          _saveUiPrefs(_themeMode, clamped);
+        },
       ),
     );
   }
@@ -197,11 +273,25 @@ class _ControlPanelState extends State<ControlPanel> with WindowListener {
         _startAtLogin = settings['startAtLogin'] as bool? ?? false;
       }
       final liveEvents = (data['events'] as List? ?? [])
-          .cast<Map<String, dynamic>>()
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList()
           .reversed
           .toList();
-      if (_historyCalls.isEmpty && liveEvents.isNotEmpty) {
-        _historyCalls = liveEvents;
+      if (liveEvents.isNotEmpty) {
+        final seen = <String>{
+          for (final item in _historyCalls) _callDedupKey(item),
+        };
+        final incoming = <Map<String, dynamic>>[];
+        for (final event in liveEvents) {
+          final key = _callDedupKey(event);
+          if (seen.add(key)) {
+            incoming.add(event);
+          }
+        }
+        if (incoming.isNotEmpty) {
+          _historyCalls = [...incoming, ..._historyCalls];
+        }
       }
       setState(() {
         _snapshot = data;
@@ -212,6 +302,15 @@ class _ControlPanelState extends State<ControlPanel> with WindowListener {
     } finally {
       _polling = false;
     }
+  }
+
+  String _callDedupKey(Map<String, dynamic> call) {
+    final id = call['id'];
+    if (id != null) {
+      final text = id.toString();
+      if (text.isNotEmpty) return 'id:$text';
+    }
+    return 'ts:${call['timestamp'] ?? ''}|${call['toolName'] ?? ''}|${call['durationMs'] ?? ''}';
   }
 
   Future<void> _loadHistory() async {
@@ -268,7 +367,11 @@ class _ControlPanelState extends State<ControlPanel> with WindowListener {
     }
   }
 
-  Future<void> _saveSettings(Map<String, dynamic> settings, {String notice = '设置已保存'}) async {
+  Future<void> _saveSettings(
+    Map<String, dynamic> settings, {
+    String notice = '设置已保存',
+    bool resetEditing = false,
+  }) async {
     setState(() {
       _busy = true;
       _error = null;
@@ -276,7 +379,9 @@ class _ControlPanelState extends State<ControlPanel> with WindowListener {
     });
     try {
       await _api!.request('PUT', '/settings', settings);
-      _editing = false;
+      if (resetEditing) {
+        _editing = false;
+      }
       await _refresh();
       if (mounted) setState(() => _notice = notice);
     } catch (error) {
@@ -298,7 +403,7 @@ class _ControlPanelState extends State<ControlPanel> with WindowListener {
       'preventSleep': _preventSleep,
       'startAtLogin': _startAtLogin,
     });
-    await _saveSettings(settings);
+    await _saveSettings(settings, resetEditing: true);
   }
 
   Future<void> _addServer() async {

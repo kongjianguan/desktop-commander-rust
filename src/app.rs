@@ -244,10 +244,12 @@ pub fn private_dir(path: &Path) -> Result<()> {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let user = std::env::var("USERNAME")?;
         let status = std::process::Command::new("icacls")
             .arg(path)
             .args(["/inheritance:r", "/grant:r", &format!("{user}:(OI)(CI)F")])
+            .creation_flags(0x08000000)
             .output()?;
         anyhow::ensure!(status.status.success(), "Unable to restrict configuration directory ACL");
     }
@@ -657,6 +659,7 @@ impl App {
         let old_settings = self.settings.read().await.clone();
 
         let global_changed = old_settings.device_name != new_settings.device_name
+            || old_settings.proxy_enabled != new_settings.proxy_enabled
             || old_settings.proxy != new_settings.proxy
             || old_settings.no_proxy != new_settings.no_proxy
             || old_settings.prevent_sleep != new_settings.prevent_sleep;

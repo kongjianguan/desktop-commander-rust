@@ -482,7 +482,19 @@ pub async fn run(command: &Command, dir: &Path) -> Result<()> {
                 SettingsAction::Set { key, value } => {
                     let previous: Settings = serde_json::from_value(data.clone())?;
                     assign(&mut data, key, value)?;
-                    let updated: Settings = serde_json::from_value(data.clone())?;
+                    let mut updated: Settings = serde_json::from_value(data.clone())?;
+                    if key == "serverUrl" {
+                        let target_idx = updated
+                            .servers
+                            .iter()
+                            .position(|s| s.id == crate::app::OFFICIAL_SERVER_ID)
+                            .or_else(|| (!updated.servers.is_empty()).then_some(0));
+                        if let Some(idx) = target_idx {
+                            updated.servers[idx].url = updated.server_url.trim().trim_end_matches('/').to_owned();
+                        }
+                        data = serde_json::to_value(&updated)?;
+                    }
+                    updated.normalize();
                     updated.validate()?;
                     if connected {
                         client
@@ -517,13 +529,13 @@ pub async fn run(command: &Command, dir: &Path) -> Result<()> {
                     client.request(Method::POST, "logout", None).await?;
                 }
             } else {
-                // No agent owns the instance; delete only the credential files.
-                let app = crate::app::App::load(dir.to_owned())?;
-                let session = app.dir.join("session.json");
+                // No agent owns the instance; delete only the credential files without loading full App state.
+                let _lock = instance_lock(dir)?.context("Agent is starting; retry the command")?;
+                let session = dir.join("session.json");
                 if session.exists() {
                     std::fs::remove_file(session)?;
                 }
-                let sessions_dir = app.sessions_dir();
+                let sessions_dir = dir.join("sessions");
                 if sessions_dir.exists() {
                     std::fs::remove_dir_all(sessions_dir)?;
                 }

@@ -252,17 +252,55 @@ impl Tools {
 }
 
 pub fn checked_path(input: &str, config: &Value) -> Result<PathBuf> {
-    let path = if input == "~" || input.starts_with("~/") {
-        directories::BaseDirs::new().context("Home directory unavailable")?.home_dir().join(input.trim_start_matches('~').trim_start_matches('/'))
-    } else { PathBuf::from(input) };
+    let expand_tilde = |raw: &str| -> Result<PathBuf> {
+        if raw == "~" || raw.starts_with("~/") {
+            Ok(directories::BaseDirs::new()
+                .context("Home directory unavailable")?
+                .home_dir()
+                .join(raw.trim_start_matches('~').trim_start_matches('/')))
+        } else {
+            Ok(PathBuf::from(raw))
+        }
+    };
+    let path = expand_tilde(input)?;
     ensure!(path.is_absolute(), "An absolute path is required");
     let path = path_clean::clean(path);
     if let Some(allowed) = config["allowedDirectories"].as_array().filter(|dirs| !dirs.is_empty()) {
-        let mut ancestor = path.as_path();
+        let mut allowed_canonical = Vec::new();
+        for base in allowed {
+            if let Some(raw) = base.as_str() {
+                if let Ok(expanded) = expand_tilde(raw) {
+                    if let Ok(canon) = expanded.canonicalize() {
+                        allowed_canonical.push(canon);
+                    }
+                }
+            }
+        }
+        ensure!(!allowed_canonical.is_empty(), "No valid allowedDirectories available");
+        // Resolve dangling symlinks so a symlink inside allowedDirectories pointing outside cannot escape
+        let mut target = path.clone();
+        for _ in 0..16 {
+            let mut probe = target.as_path();
+            while std::fs::symlink_metadata(probe).is_err() {
+                probe = probe.parent().context("Invalid destination")?;
+            }
+            if std::fs::symlink_metadata(probe).is_ok_and(|m| m.file_type().is_symlink()) && !probe.exists() {
+                let link = std::fs::read_link(probe)?;
+                let resolved = if link.is_absolute() {
+                    link
+                } else {
+                    probe.parent().context("Invalid symlink parent")?.join(link)
+                };
+                let rest = target.strip_prefix(probe).unwrap_or(Path::new(""));
+                target = path_clean::clean(resolved.join(rest));
+            } else {
+                break;
+            }
+        }
+        let mut ancestor = target.as_path();
         while !ancestor.exists() { ancestor = ancestor.parent().context("Invalid destination")?; }
         let canonical = ancestor.canonicalize()?;
-        let mut permitted = false;
-        for base in allowed { if canonical.starts_with(Path::new(base.as_str().context("Invalid allowed directory")?).canonicalize()?) { permitted = true; break; } }
+        let permitted = allowed_canonical.iter().any(|base| canonical.starts_with(base));
         ensure!(permitted,"Path is outside allowedDirectories");
     }
     Ok(path)
@@ -273,9 +311,17 @@ fn image(path: &Path) -> bool { matches!(path.extension().and_then(|s|s.to_str()
 fn directory_result(base:&Path,depth:usize) -> Result<Value> {
     let mut entries = Vec::new();
     for entry in walkdir::WalkDir::new(base).max_depth(depth).sort_by_file_name().follow_links(false).into_iter().skip(1) {
-        let entry = entry?;
         ensure!(entries.len() < 10_000,"Directory listing exceeds 10000 entries; reduce depth");
-        entries.push(format!("[{}] {}",if entry.file_type().is_dir(){"DIR"}else{"FILE"},entry.path().strip_prefix(base)?.display()));
+        match entry {
+            Ok(entry) => {
+                entries.push(format!("[{}] {}",if entry.file_type().is_dir(){"DIR"}else{"FILE"},entry.path().strip_prefix(base)?.display()));
+            }
+            Err(err) => {
+                if let Some(p) = err.path().and_then(|p| p.strip_prefix(base).ok()) {
+                    entries.push(format!("[DENIED] {}", p.display()));
+                }
+            }
+        }
     }
     let file_name = base.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     Ok(json!({"content":[{"type":"text","text":entries.join("\n")}],"structuredContent":{
@@ -392,7 +438,14 @@ pub async fn recent(app: &crate::app::App) -> Result<Vec<Value>> {
     for name in ["history.previous.jsonl","history.jsonl"] {
         let path = app.dir.join(name); if !path.exists() { continue; }
         let mut lines = BufReader::new(tokio::fs::File::open(path).await?).lines();
-        while let Some(line) = lines.next_line().await? { records.push_back(serde_json::from_str(&line)?); while records.len() > 1000 { records.pop_front(); } }
+        while let Some(line) = lines.next_line().await? {
+            let trimmed = line.trim();
+            if trimmed.is_empty() { continue; }
+            if let Ok(record) = serde_json::from_str::<Value>(trimmed) {
+                records.push_back(record);
+                while records.len() > 1000 { records.pop_front(); }
+            }
+        }
     }
     Ok(records.into_iter().collect())
 }
