@@ -50,6 +50,35 @@ pub struct Settings {
     pub tools: Value,
 }
 
+fn default_shell() -> String {
+    if cfg!(windows) {
+        "powershell.exe".to_string()
+    } else if cfg!(target_os = "android") {
+        std::env::var("PREFIX")
+            .ok()
+            .map(|prefix| format!("{prefix}/bin/sh"))
+            .filter(|shell| Path::new(shell).is_file())
+            .unwrap_or_else(|| "/system/bin/sh".to_string())
+    } else {
+        if let Ok(shell) = std::env::var("SHELL") {
+            if Path::new(&shell).is_file() {
+                return shell;
+            }
+        }
+        let candidates: &[&str] = if cfg!(target_os = "macos") {
+            &["/bin/zsh", "/bin/bash", "/bin/sh"]
+        } else {
+            &["/bin/bash", "/bin/zsh", "/bin/sh"]
+        };
+        candidates
+            .iter()
+            .find(|shell| Path::new(shell).is_file())
+            .copied()
+            .unwrap_or("/bin/sh")
+            .to_string()
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -62,10 +91,7 @@ impl Default for Settings {
             auto_connect: true,
             prevent_sleep: false,
             start_at_login: false,
-            tools: json!({"blockedCommands": [], "defaultShell": if cfg!(windows) {"powershell.exe".to_string()} else if cfg!(target_os="android") {
-                std::env::var("PREFIX").ok().map(|prefix|format!("{prefix}/bin/sh")).filter(|shell|Path::new(shell).is_file())
-                    .unwrap_or_else(||"/system/bin/sh".to_string())
-            } else {"/bin/sh".to_string()},
+            tools: json!({"blockedCommands": [], "defaultShell": default_shell(),
                 "allowedDirectories": [], "fileReadLineLimit": 1000, "fileWriteLineLimit": 1000,
                 "telemetryEnabled": false, "defaultEditorName": "", "defaultEditorPath": ""}),
         }

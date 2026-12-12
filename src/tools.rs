@@ -92,8 +92,9 @@ impl Tools {
                 let entries:Vec<_> = config.as_object().context("Invalid tool configuration")?.iter().filter(|(key,_)|key.as_str() != "systemInfo" && key.as_str() != "version")
                     .map(|(key,value)|json!({"key":key,"value":value,"valueType":if value.is_array(){"array"}else if value.is_boolean(){"boolean"}else if value.is_number(){"number"}else{"string"},
                         "editable":key != "telemetryEnabled"})).collect();
+                let available_shells = available_shells(prefs.tools["defaultShell"].as_str());
                 Ok(json!({"content":[{"type":"text","text":serde_json::to_string_pretty(&config)?}],
-                    "structuredContent":{"config":config,"entries":entries,"uiHints":{"availableShells":[prefs.tools["defaultShell"]]}}}))
+                    "structuredContent":{"config":config,"entries":entries,"uiHints":{"availableShells":available_shells}}}))
             }
             "set_config_value" => {
                 let key = string(args, "key")?;
@@ -144,7 +145,17 @@ impl Tools {
                 let mut results = Vec::new();
                 for file in args["paths"].as_array().context("paths must be array")? {
                     let call = json!({"path":file});
-                    results.push(Box::pin(Self::dispatch(app, "read_file", &call)).await?);
+                    match Box::pin(Self::dispatch(app, "read_file", &call)).await {
+                        Ok(mut item) => {
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.entry("path").or_insert_with(|| file.clone());
+                            }
+                            results.push(item);
+                        }
+                        Err(error) => {
+                            results.push(json!({"path": file, "isError": true, "error": format!("{error:#}")}));
+                        }
+                    }
                 }
                 Ok(result(json!({"files":results})))
             }
@@ -194,7 +205,7 @@ impl Tools {
                     for item in blocked { if let Some(item) = item.as_str() { ensure!(!command.split_whitespace().any(|word|word == item),"Command is blocked: {item}"); } }
                 }
                 let shell = args["shell"].as_str().or(prefs.tools["defaultShell"].as_str()).context("defaultShell missing")?;
-                Ok(result(app.tools.terminal.start(command,shell,number(args,"timeout_ms",1000),args["verbose_timing"].as_bool().unwrap_or(false)).await?))
+                Ok(result(app.tools.terminal.start(command,shell,number(args,"timeout_ms",3000),args["verbose_timing"].as_bool().unwrap_or(false)).await?))
             }
             "read_process_output" => Ok(result(app.tools.terminal.read(number(args,"pid",0) as u32,number(args,"timeout_ms",0),args["offset"].as_i64(),number(args,"length",lines as u64) as usize,args["verbose_timing"].as_bool().unwrap_or(false)).await?)),
             "interact_with_process" => Ok(result(app.tools.terminal.interact(number(args,"pid",0) as u32,string(args,"input")?,number(args,"timeout_ms",1000),args["wait_for_prompt"].as_bool().unwrap_or(true),args["verbose_timing"].as_bool().unwrap_or(false)).await?)),
@@ -258,6 +269,58 @@ fn directory_result(base:&Path,depth:usize) -> Result<Value> {
     }
     Ok(json!({"content":[{"type":"text","text":entries.join("\n")}],"structuredContent":{
         "filePath":base,"fileName":base.file_name().unwrap_or_default(),"fileType":"directory"}}))
+}
+
+fn available_shells(current: Option<&str>) -> Vec<String> {
+    let mut shells = Vec::new();
+    if let Some(cur) = current {
+        let cur = cur.trim();
+        if !cur.is_empty() {
+            shells.push(cur.to_owned());
+        }
+    }
+    let mut push_if_valid = |candidate: &str| {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && !shells.iter().any(|s| s == trimmed) {
+            if cfg!(windows) || Path::new(trimmed).is_file() {
+                shells.push(trimmed.to_owned());
+            }
+        }
+    };
+    if cfg!(windows) {
+        push_if_valid("powershell.exe");
+        push_if_valid("pwsh.exe");
+        push_if_valid("cmd.exe");
+    } else if cfg!(target_os = "android") {
+        if let Ok(prefix) = std::env::var("PREFIX") {
+            push_if_valid(&format!("{prefix}/bin/zsh"));
+            push_if_valid(&format!("{prefix}/bin/bash"));
+            push_if_valid(&format!("{prefix}/bin/sh"));
+        }
+        push_if_valid("/system/bin/sh");
+    } else {
+        if let Ok(env_shell) = std::env::var("SHELL") {
+            push_if_valid(&env_shell);
+        }
+        if cfg!(target_os = "macos") {
+            push_if_valid("/bin/zsh");
+            push_if_valid("/bin/bash");
+            push_if_valid("/bin/sh");
+        } else {
+            push_if_valid("/bin/bash");
+            push_if_valid("/bin/zsh");
+            push_if_valid("/bin/sh");
+        }
+        if let Ok(etc_shells) = std::fs::read_to_string("/etc/shells") {
+            for line in etc_shells.lines() {
+                let line = line.trim();
+                if !line.is_empty() && !line.starts_with('#') {
+                    push_if_valid(line);
+                }
+            }
+        }
+    }
+    shells
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {

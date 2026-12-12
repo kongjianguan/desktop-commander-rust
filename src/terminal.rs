@@ -198,8 +198,12 @@ impl Terminal {
         let sessions = self.sessions.lock().await;
         let mut result = Vec::new();
         for session in sessions.values() {
+            let exit_code = *session.exit.lock().await;
+            if exit_code.is_some() {
+                continue;
+            }
             result.push(json!({"pid": session.pid, "command": session.command,
-                "runtime": session.started.elapsed().as_millis(), "exitCode": *session.exit.lock().await}));
+                "runtime": session.started.elapsed().as_millis(), "exitCode": exit_code}));
         }
         json!(result)
     }

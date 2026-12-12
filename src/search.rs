@@ -82,8 +82,13 @@ impl Searches {
             if let Err(error) = result { *active.error.lock().await = Some(format!("{error:#}")); }
             active.complete.store(true, Ordering::Release);
         });
+        let wait_session = session.clone();
         sessions.insert(id.clone(), session); drop(sessions);
-        tokio::time::sleep(Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(100).min(5000))).await;
+        let max_wait = Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(500).min(5000));
+        let deadline = Instant::now() + max_wait;
+        while !wait_session.complete.load(Ordering::Acquire) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
         self.more(&id, 0, 100).await
     }
     pub async fn more(&self, id: &str, offset: usize, length: usize) -> Result<Value> {
