@@ -50,8 +50,12 @@ pub async fn wait_for_termination() -> Result<()> {
 pub fn kill_tree(pid:u32) -> Result<()> {
     ensure!(pid > 1 && pid != std::process::id(),"Refusing to terminate this process or PID 1");
     #[cfg(windows)] {
-        let status = Command::new("taskkill").args(["/PID",&pid.to_string(),"/T","/F"]).output()?;
-        ensure!(status.status.success(),"taskkill failed: {}",String::from_utf8_lossy(&status.stderr));
+        use std::os::windows::process::CommandExt;
+        let status = Command::new("taskkill")
+            .args(["/PID",&pid.to_string(),"/T","/F"])
+            .creation_flags(0x08000000)
+            .output()?;
+        ensure!(status.status.success() || status.status.code() == Some(128),"taskkill failed: {}",String::from_utf8_lossy(&status.stderr));
     }
     #[cfg(unix)] {
         let system = sysinfo::System::new_all();
@@ -136,12 +140,28 @@ pub fn autostart(enabled:bool,dir:&Path) -> Result<()> {
         } else if path.exists() {std::fs::remove_file(path)?;}
     }
     #[cfg(windows)] {
-        let command = format!("\"{}\" --config-dir \"{}\" remote",exe.display(),dir.display());
-        let mut cmd = Command::new("reg");
-        cmd.args([if enabled {"add"} else {"delete"},"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run","/v","DesktopCommanderRust","/f"]);
-        if enabled {cmd.args(["/t","REG_SZ","/d",&command]);}
-        let result = cmd.output()?;
-        ensure!(result.status.success(),"Unable to update startup entry: {}",String::from_utf8_lossy(&result.stderr));
+        use std::os::windows::process::CommandExt;
+        const RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+        if enabled {
+            let command = format!("\"{}\" --config-dir \"{}\" remote",exe.display(),dir.display());
+            let result = Command::new("reg")
+                .args(["add",RUN_KEY,"/v","DesktopCommanderRust","/t","REG_SZ","/d",&command,"/f"])
+                .creation_flags(0x08000000)
+                .output()?;
+            ensure!(result.status.success(),"Unable to update startup entry: {}",String::from_utf8_lossy(&result.stderr));
+        } else {
+            let query = Command::new("reg")
+                .args(["query",RUN_KEY,"/v","DesktopCommanderRust"])
+                .creation_flags(0x08000000)
+                .output()?;
+            if query.status.success() {
+                let result = Command::new("reg")
+                    .args(["delete",RUN_KEY,"/v","DesktopCommanderRust","/f"])
+                    .creation_flags(0x08000000)
+                    .output()?;
+                ensure!(result.status.success(),"Unable to update startup entry: {}",String::from_utf8_lossy(&result.stderr));
+            }
+        }
     }
     Ok(())
 }

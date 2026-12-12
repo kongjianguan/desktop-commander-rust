@@ -74,8 +74,14 @@ impl Terminal {
         let mut builder = tokio::process::Command::new(shell);
         let name = std::path::Path::new(shell).file_name().context("Shell executable is missing")?.to_string_lossy().to_lowercase();
         match name.as_str() {
-            "cmd.exe"|"cmd" => {builder.args(["/D","/S","/C",command]);}
-            "powershell.exe"|"powershell"|"pwsh.exe"|"pwsh" => {builder.args(["-NoLogo","-NoProfile","-Command",command]);}
+            "cmd.exe"|"cmd" => {
+                let wrapped = format!("chcp 65001>nul & {command}");
+                builder.args(["/D","/S","/C",&wrapped]);
+            }
+            "powershell.exe"|"powershell"|"pwsh.exe"|"pwsh" => {
+                let wrapped = format!("[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; {command}");
+                builder.args(["-NoLogo","-NoProfile","-Command",&wrapped]);
+            }
             _ => {builder.args(["-c",command]);}
         }
         builder.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())

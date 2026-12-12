@@ -129,12 +129,16 @@ class _ControlPanelState extends State<ControlPanel> with WindowListener {
       await windowManager.ensureInitialized();
       await windowManager.setMinimumSize(const Size(740, 560));
       await windowManager.setSize(const Size(960, 680));
-      if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
+      if (Platform.isMacOS) {
         try {
           await windowManager.setTitleBarStyle(
             TitleBarStyle.hidden,
             windowButtonVisibility: true,
           );
+        } catch (_) {}
+      }
+      if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
+        try {
           await windowManager.setPreventClose(true);
         } catch (_) {}
       }

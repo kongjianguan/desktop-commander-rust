@@ -767,7 +767,7 @@ dependencies = [
 
 [[package]]
 name = "desktop-commander"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "atomicwrites",
