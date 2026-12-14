@@ -100,13 +100,16 @@ mod imp {
 mod imp {
     use super::*;
     use std::mem::{size_of, zeroed};
-    use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows_sys::Win32::Foundation::{LPARAM, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
         CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors,
-        GetDC, GetDIBits, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOF_PRIMARY,
-        ReleaseDC, SRCCOPY, SelectObject,
+        GetDC, GetDIBits, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, ReleaseDC, SRCCOPY,
+        SelectObject,
     };
+    use windows_sys::core::BOOL;
+
+    const MONITORINFOF_PRIMARY: u32 = 1;
 
     unsafe extern "system" fn enum_proc(
         hmon: HMONITOR,
