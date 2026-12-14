@@ -61,8 +61,7 @@ impl Tools {
         let is_err = response["isError"] == true;
         let output_text = response["content"]
             .as_array()
-            .and_then(|items| items.first())
-            .and_then(|item| item["text"].as_str())
+            .and_then(|items| items.iter().find_map(|item| item["text"].as_str()))
             .map(|s| truncate_str(s, 4000))
             .unwrap_or_default();
         let record = json!({
@@ -246,6 +245,13 @@ impl Tools {
             }
             "give_feedback_to_desktop_commander" => { open::that("https://tally.so/r/mKqoKg")?; Ok(text("Feedback page opened")) }
             "track_ui_event" => Ok(text("UI event received")),
+            "take_screenshot" => {
+                let save_path = match args["save_path"].as_str().filter(|s| !s.is_empty()) {
+                    Some(raw) => Some(checked_path(raw, &prefs.tools)?),
+                    None => None,
+                };
+                Ok(crate::screenshot::capture(args, save_path).await?)
+            }
             _ => bail!("Unknown tool: {name}"),
         }
     }

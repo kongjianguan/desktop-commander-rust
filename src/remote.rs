@@ -133,10 +133,19 @@ impl Cloud {
             .await
             .context("Session missing")?;
         let settings = self.app.settings.read().await;
+        let (has_screen, displays) = crate::screenshot::screen_capabilities();
         let caps = if online {
-            json!({"app_version": env!("CARGO_PKG_VERSION"), "transport_broadcast_v1": true})
+            json!({
+                "app_version": env!("CARGO_PKG_VERSION"),
+                "transport_broadcast_v1": true,
+                "has_screen": has_screen,
+                "displays": displays
+            })
         } else {
-            json!({"app_version": env!("CARGO_PKG_VERSION")})
+            json!({
+                "app_version": env!("CARGO_PKG_VERSION"),
+                "has_screen": has_screen
+            })
         };
         self.request(
             reqwest::Method::PATCH,

@@ -7,6 +7,7 @@ mod documents;
 mod mcp;
 mod platform;
 mod remote;
+mod screenshot;
 mod tools;
 mod terminal;
 mod search;
