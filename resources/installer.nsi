@@ -8,6 +8,9 @@ Page instfiles
 UninstPage uninstConfirm
 UninstPage instfiles
 Section
+  nsExec::ExecToLog 'taskkill /F /IM desktop-commander.exe /T'
+  nsExec::ExecToLog 'taskkill /F /IM desktop_commander.exe /T'
+  Sleep 500
   SetOutPath "$INSTDIR"
   File /r "${BUNDLE}\*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -19,6 +22,9 @@ Section
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DesktopCommanderRust" "UninstallString" '"$INSTDIR\Uninstall.exe"'
 SectionEnd
 Section "Uninstall"
+  nsExec::ExecToLog 'taskkill /F /IM desktop-commander.exe /T'
+  nsExec::ExecToLog 'taskkill /F /IM desktop_commander.exe /T'
+  Sleep 500
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DesktopCommanderRust"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "DesktopCommanderRust"
   RMDir /r "$SMPROGRAMS\Desktop Commander"

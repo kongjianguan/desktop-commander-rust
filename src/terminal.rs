@@ -74,8 +74,14 @@ impl Terminal {
         let mut builder = tokio::process::Command::new(shell);
         let name = std::path::Path::new(shell).file_name().context("Shell executable is missing")?.to_string_lossy().to_lowercase();
         match name.as_str() {
-            "cmd.exe"|"cmd" => {builder.args(["/D","/S","/C",command]);}
-            "powershell.exe"|"powershell"|"pwsh.exe"|"pwsh" => {builder.args(["-NoLogo","-NoProfile","-Command",command]);}
+            "cmd.exe"|"cmd" => {
+                let wrapped = format!("chcp 65001>nul & {command}");
+                builder.args(["/D","/S","/C",&wrapped]);
+            }
+            "powershell.exe"|"powershell"|"pwsh.exe"|"pwsh" => {
+                let wrapped = format!("[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; {command}");
+                builder.args(["-NoLogo","-NoProfile","-Command",&wrapped]);
+            }
             _ => {builder.args(["-c",command]);}
         }
         builder.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
@@ -143,22 +149,46 @@ impl Terminal {
         let bytes: Vec<_> = output.iter().copied().collect();
         let mut cursor = session.cursor.lock().await;
         let discarded = session.discarded.load(std::sync::atomic::Ordering::Relaxed);
-        let implicit = offset.is_none() || offset == Some(0);
+        let implicit = offset.is_none();
         let begin = if implicit {cursor.saturating_sub(discarded).min(bytes.len())} else {0};
         let remaining=&bytes[begin..];
         let exit = *session.exit.lock().await;
         let valid=match std::str::from_utf8(remaining) {Err(error) if exit.is_none() && error.error_len().is_none()=>error.valid_up_to(),_=>remaining.len()};
-        let text = String::from_utf8_lossy(&remaining[..valid]);
-        let lines: Vec<_> = text.split_inclusive('\n').collect();
+        let raw = &remaining[..valid];
+        let mut raw_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut pos = 0usize;
+        for (i, &b) in raw.iter().enumerate() {
+            if b == b'\n' {
+                raw_ranges.push((pos, i + 1));
+                pos = i + 1;
+            }
+        }
+        if pos < raw.len() {
+            raw_ranges.push((pos, raw.len()));
+        }
         let start = match offset {
-            Some(n) if n < 0 => lines.len().saturating_sub(n.unsigned_abs() as usize),
+            Some(n) if n < 0 => raw_ranges.len().saturating_sub(n.unsigned_abs() as usize),
             Some(n) if n > 0 => n as usize,
             _ => 0,
         };
-        let end = start.saturating_add(length.min(10_000)).min(lines.len());
-        let content = if start >= lines.len() { String::new() } else { lines[start..end].concat() };
-        let consumed = if end == lines.len() {valid} else {lines[..end].iter().map(|line|line.len()).sum()};
-        *cursor = discarded+begin+consumed;
+        let end = start.saturating_add(length.min(10_000)).min(raw_ranges.len());
+        let content = if start >= raw_ranges.len() || start >= end {
+            String::new()
+        } else {
+            let byte_start = raw_ranges[start].0;
+            let byte_end = raw_ranges[end - 1].1;
+            String::from_utf8_lossy(&raw[byte_start..byte_end]).into_owned()
+        };
+        if implicit {
+            let consumed = if end == raw_ranges.len() {
+                valid
+            } else if end == 0 {
+                0
+            } else {
+                raw_ranges[end - 1].1
+            };
+            *cursor = discarded + begin + consumed;
+        }
         let blocked=exit.is_none()&&has_prompt(&output);
         let mut data=json!({"pid": pid, "output": content, "isBlocked":blocked,"isRunning":exit.is_none(), "exitCode": exit,
             "runtimeMs": session.started.elapsed().as_millis(), "totalLines": bytes.iter().filter(|&&c|c == b'\n').count()+usize::from(bytes.last().is_some_and(|&c|c != b'\n')),
@@ -198,15 +228,30 @@ impl Terminal {
         let sessions = self.sessions.lock().await;
         let mut result = Vec::new();
         for session in sessions.values() {
+            let exit_code = *session.exit.lock().await;
+            if exit_code.is_some() {
+                continue;
+            }
             result.push(json!({"pid": session.pid, "command": session.command,
-                "runtime": session.started.elapsed().as_millis(), "exitCode": *session.exit.lock().await}));
+                "runtime": session.started.elapsed().as_millis(), "exitCode": exit_code}));
         }
         json!(result)
     }
 
     pub async fn shutdown(&self) -> Result<()> {
         let pids: Vec<_> = self.sessions.lock().await.keys().copied().collect();
-        for pid in pids { self.terminate(pid).await?; }
+        let mut first_err: Option<anyhow::Error> = None;
+        for pid in pids {
+            if let Err(err) = self.terminate(pid).await {
+                tracing::warn!(pid, "Failed to terminate session on shutdown: {err:#}");
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(())
     }
 }

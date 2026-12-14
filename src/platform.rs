@@ -50,8 +50,12 @@ pub async fn wait_for_termination() -> Result<()> {
 pub fn kill_tree(pid:u32) -> Result<()> {
     ensure!(pid > 1 && pid != std::process::id(),"Refusing to terminate this process or PID 1");
     #[cfg(windows)] {
-        let status = Command::new("taskkill").args(["/PID",&pid.to_string(),"/T","/F"]).output()?;
-        ensure!(status.status.success(),"taskkill failed: {}",String::from_utf8_lossy(&status.stderr));
+        use std::os::windows::process::CommandExt;
+        let status = Command::new("taskkill")
+            .args(["/PID",&pid.to_string(),"/T","/F"])
+            .creation_flags(0x08000000)
+            .output()?;
+        ensure!(status.status.success() || status.status.code() == Some(128),"taskkill failed: {}",String::from_utf8_lossy(&status.stderr));
     }
     #[cfg(unix)] {
         let system = sysinfo::System::new_all();
@@ -93,9 +97,17 @@ impl SleepGuard {
         #[cfg(target_os="macos")]
         let child = Command::new("/usr/bin/caffeinate").args(["-i","-w",&std::process::id().to_string()]).spawn()?;
         #[cfg(target_os="linux")]
-        let child = Command::new("systemd-inhibit").args(["--what=sleep","--why=Desktop Commander remote connection","--mode=block","sleep","infinity"]).spawn()?;
-        #[cfg(any(target_os="macos",target_os="linux"))]
+        let child = match Command::new("systemd-inhibit").args(["--what=sleep","--why=Desktop Commander remote connection","--mode=block","sleep","infinity"]).spawn() {
+            Ok(child) => Some(child),
+            Err(error) => {
+                tracing::warn!("Sleep inhibition unavailable on this Linux environment (systemd-inhibit failed): {error}");
+                None
+            }
+        };
+        #[cfg(target_os="macos")]
         return Ok(Self {child:Some(child)});
+        #[cfg(target_os="linux")]
+        return Ok(Self {child});
         #[cfg(target_os="android")]
         anyhow::bail!("Android sleep prevention is managed by Termux; use termux-wake-lock outside Desktop Commander");
         #[cfg(not(any(windows,target_os="macos",target_os="linux",target_os="android")))]
@@ -136,12 +148,28 @@ pub fn autostart(enabled:bool,dir:&Path) -> Result<()> {
         } else if path.exists() {std::fs::remove_file(path)?;}
     }
     #[cfg(windows)] {
-        let command = format!("\"{}\" --config-dir \"{}\" remote",exe.display(),dir.display());
-        let mut cmd = Command::new("reg");
-        cmd.args([if enabled {"add"} else {"delete"},"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run","/v","DesktopCommanderRust","/f"]);
-        if enabled {cmd.args(["/t","REG_SZ","/d",&command]);}
-        let result = cmd.output()?;
-        ensure!(result.status.success(),"Unable to update startup entry: {}",String::from_utf8_lossy(&result.stderr));
+        use std::os::windows::process::CommandExt;
+        const RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+        if enabled {
+            let command = format!("\"{}\" --config-dir \"{}\" remote",exe.display(),dir.display());
+            let result = Command::new("reg")
+                .args(["add",RUN_KEY,"/v","DesktopCommanderRust","/t","REG_SZ","/d",&command,"/f"])
+                .creation_flags(0x08000000)
+                .output()?;
+            ensure!(result.status.success(),"Unable to update startup entry: {}",String::from_utf8_lossy(&result.stderr));
+        } else {
+            let query = Command::new("reg")
+                .args(["query",RUN_KEY,"/v","DesktopCommanderRust"])
+                .creation_flags(0x08000000)
+                .output()?;
+            if query.status.success() {
+                let result = Command::new("reg")
+                    .args(["delete",RUN_KEY,"/v","DesktopCommanderRust","/f"])
+                    .creation_flags(0x08000000)
+                    .output()?;
+                ensure!(result.status.success(),"Unable to update startup entry: {}",String::from_utf8_lossy(&result.stderr));
+            }
+        }
     }
     Ok(())
 }

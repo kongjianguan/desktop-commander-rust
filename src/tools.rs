@@ -58,8 +58,22 @@ impl Tools {
             Self::dispatch(&app, name, &args).await
         }.await;
         let response = match response { Ok(value) => value, Err(error) => json!({"content":[{"type":"text","text":format!("{error:#}")}],"isError":true}) };
-        let record = json!({"timestamp":chrono::Utc::now().to_rfc3339(),"toolName":name,
-            "success":response["isError"] != true,"durationMs":started.elapsed().as_millis()});
+        let is_err = response["isError"] == true;
+        let output_text = response["content"]
+            .as_array()
+            .and_then(|items| items.iter().find_map(|item| item["text"].as_str()))
+            .map(|s| truncate_str(s, 4000))
+            .unwrap_or_default();
+        let record = json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "toolName": name,
+            "success": !is_err,
+            "durationMs": started.elapsed().as_millis(),
+            "args": truncate_json(&args, 2000),
+            "output": output_text,
+            "error": if is_err { Some(output_text.clone()) } else { None::<String> },
+        });
         if let Err(error) = history(&app, &record).await { tracing::error!("History write failed: {error:#}"); }
         app.event(record).await;
         response
@@ -77,8 +91,9 @@ impl Tools {
                 let entries:Vec<_> = config.as_object().context("Invalid tool configuration")?.iter().filter(|(key,_)|key.as_str() != "systemInfo" && key.as_str() != "version")
                     .map(|(key,value)|json!({"key":key,"value":value,"valueType":if value.is_array(){"array"}else if value.is_boolean(){"boolean"}else if value.is_number(){"number"}else{"string"},
                         "editable":key != "telemetryEnabled"})).collect();
+                let available_shells = available_shells(prefs.tools["defaultShell"].as_str());
                 Ok(json!({"content":[{"type":"text","text":serde_json::to_string_pretty(&config)?}],
-                    "structuredContent":{"config":config,"entries":entries,"uiHints":{"availableShells":[prefs.tools["defaultShell"]]}}}))
+                    "structuredContent":{"config":config,"entries":entries,"uiHints":{"availableShells":available_shells}}}))
             }
             "set_config_value" => {
                 let key = string(args, "key")?;
@@ -119,17 +134,32 @@ impl Tools {
                     index += 1;
                     if offset >= 0 && output.len() == length { break; }
                 }
-                let content = output.into_iter().take(length).collect::<Vec<_>>().join("\n");
+                let content = if offset < 0 {
+                    output.into_iter().collect::<Vec<_>>().join("\n")
+                } else {
+                    output.into_iter().take(length).collect::<Vec<_>>().join("\n")
+                };
                 let mime = if file.extension().is_some_and(|ext| ext == "md") {"text/markdown"} else {"text/plain"};
+                let file_name = file.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 Ok(json!({"content":[{"type":"text","text":content}],"structuredContent":{
-                    "filePath":file,"fileName":file.file_name().unwrap_or_default(),"fileType":if mime == "text/markdown" {"markdown"} else if file.extension().is_some_and(|ext|ext == "html") {"html"} else {"text"},
-                    "mimeType":mime,"sourceTool":"read_file"}}))
+                    "filePath":file,"fileName":file_name,"fileType":if mime == "text/markdown" {"markdown"} else if file.extension().is_some_and(|ext|ext == "html") {"html"} else {"text"},
+                    "mimeType":mime,"sourceTool":"read_file","content":content}}))
             }
             "read_multiple_files" => {
                 let mut results = Vec::new();
                 for file in args["paths"].as_array().context("paths must be array")? {
                     let call = json!({"path":file});
-                    results.push(Box::pin(Self::dispatch(app, "read_file", &call)).await?);
+                    match Box::pin(Self::dispatch(app, "read_file", &call)).await {
+                        Ok(mut item) => {
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.entry("path").or_insert_with(|| file.clone());
+                            }
+                            results.push(item);
+                        }
+                        Err(error) => {
+                            results.push(json!({"path": file, "isError": true, "error": format!("{error:#}")}));
+                        }
+                    }
                 }
                 Ok(result(json!({"files":results})))
             }
@@ -153,6 +183,7 @@ impl Tools {
                 let old = string(args, "old_string")?; ensure!(!old.is_empty(), "old_string is empty");
                 let count = source.matches(old).count();
                 let expected = number(args,"expected_replacements",1) as usize;
+                ensure!(expected >= 1, "expected_replacements must be at least 1");
                 ensure!(count == expected, "Expected {expected} occurrences, found {count}");
                 let updated = source.replace(old, string(args,"new_string")?);
                 let pending = file.with_extension(format!("{}.pending",uuid::Uuid::new_v4()));
@@ -176,10 +207,14 @@ impl Tools {
             "start_process" => {
                 let command = string(args,"command")?;
                 if let Some(blocked) = prefs.tools["blockedCommands"].as_array() {
-                    for item in blocked { if let Some(item) = item.as_str() { ensure!(!command.split_whitespace().any(|word|word == item),"Command is blocked: {item}"); } }
+                    for item in blocked {
+                        if let Some(item) = item.as_str() {
+                            ensure!(!command_matches_blocked(command, item), "Command is blocked: {item}");
+                        }
+                    }
                 }
                 let shell = args["shell"].as_str().or(prefs.tools["defaultShell"].as_str()).context("defaultShell missing")?;
-                Ok(result(app.tools.terminal.start(command,shell,number(args,"timeout_ms",1000),args["verbose_timing"].as_bool().unwrap_or(false)).await?))
+                Ok(result(app.tools.terminal.start(command,shell,number(args,"timeout_ms",3000),args["verbose_timing"].as_bool().unwrap_or(false)).await?))
             }
             "read_process_output" => Ok(result(app.tools.terminal.read(number(args,"pid",0) as u32,number(args,"timeout_ms",0),args["offset"].as_i64(),number(args,"length",lines as u64) as usize,args["verbose_timing"].as_bool().unwrap_or(false)).await?)),
             "interact_with_process" => Ok(result(app.tools.terminal.interact(number(args,"pid",0) as u32,string(args,"input")?,number(args,"timeout_ms",1000),args["wait_for_prompt"].as_bool().unwrap_or(true),args["verbose_timing"].as_bool().unwrap_or(false)).await?)),
@@ -210,23 +245,68 @@ impl Tools {
             }
             "give_feedback_to_desktop_commander" => { open::that("https://tally.so/r/mKqoKg")?; Ok(text("Feedback page opened")) }
             "track_ui_event" => Ok(text("UI event received")),
+            "take_screenshot" => {
+                let save_path = match args["save_path"].as_str().filter(|s| !s.is_empty()) {
+                    Some(raw) => Some(checked_path(raw, &prefs.tools)?),
+                    None => None,
+                };
+                Ok(crate::screenshot::capture(args, save_path).await?)
+            }
             _ => bail!("Unknown tool: {name}"),
         }
     }
 }
 
 pub fn checked_path(input: &str, config: &Value) -> Result<PathBuf> {
-    let path = if input == "~" || input.starts_with("~/") {
-        directories::BaseDirs::new().context("Home directory unavailable")?.home_dir().join(input.trim_start_matches('~').trim_start_matches('/'))
-    } else { PathBuf::from(input) };
+    let expand_tilde = |raw: &str| -> Result<PathBuf> {
+        if raw == "~" || raw.starts_with("~/") {
+            Ok(directories::BaseDirs::new()
+                .context("Home directory unavailable")?
+                .home_dir()
+                .join(raw.trim_start_matches('~').trim_start_matches('/')))
+        } else {
+            Ok(PathBuf::from(raw))
+        }
+    };
+    let path = expand_tilde(input)?;
     ensure!(path.is_absolute(), "An absolute path is required");
     let path = path_clean::clean(path);
     if let Some(allowed) = config["allowedDirectories"].as_array().filter(|dirs| !dirs.is_empty()) {
-        let mut ancestor = path.as_path();
+        let mut allowed_canonical = Vec::new();
+        for base in allowed {
+            if let Some(raw) = base.as_str() {
+                if let Ok(expanded) = expand_tilde(raw) {
+                    if let Ok(canon) = expanded.canonicalize() {
+                        allowed_canonical.push(canon);
+                    }
+                }
+            }
+        }
+        ensure!(!allowed_canonical.is_empty(), "No valid allowedDirectories available");
+        // Resolve dangling symlinks so a symlink inside allowedDirectories pointing outside cannot escape
+        let mut target = path.clone();
+        for _ in 0..16 {
+            let mut probe = target.as_path();
+            while std::fs::symlink_metadata(probe).is_err() {
+                probe = probe.parent().context("Invalid destination")?;
+            }
+            if std::fs::symlink_metadata(probe).is_ok_and(|m| m.file_type().is_symlink()) && !probe.exists() {
+                let link = std::fs::read_link(probe)?;
+                let resolved = if link.is_absolute() {
+                    link
+                } else {
+                    probe.parent().context("Invalid symlink parent")?.join(link)
+                };
+                let rest = target.strip_prefix(probe).unwrap_or(Path::new(""));
+                target = path_clean::clean(resolved.join(rest));
+            } else {
+                break;
+            }
+        }
+        let mut ancestor = target.as_path();
         while !ancestor.exists() { ancestor = ancestor.parent().context("Invalid destination")?; }
         let canonical = ancestor.canonicalize()?;
-        let mut permitted = false;
-        for base in allowed { if canonical.starts_with(Path::new(base.as_str().context("Invalid allowed directory")?).canonicalize()?) { permitted = true; break; } }
+        let permitted = allowed_canonical.iter().any(|base| canonical.starts_with(base));
         ensure!(permitted,"Path is outside allowedDirectories");
     }
     Ok(path)
@@ -237,12 +317,114 @@ fn image(path: &Path) -> bool { matches!(path.extension().and_then(|s|s.to_str()
 fn directory_result(base:&Path,depth:usize) -> Result<Value> {
     let mut entries = Vec::new();
     for entry in walkdir::WalkDir::new(base).max_depth(depth).sort_by_file_name().follow_links(false).into_iter().skip(1) {
-        let entry = entry?;
         ensure!(entries.len() < 10_000,"Directory listing exceeds 10000 entries; reduce depth");
-        entries.push(format!("[{}] {}",if entry.file_type().is_dir(){"DIR"}else{"FILE"},entry.path().strip_prefix(base)?.display()));
+        match entry {
+            Ok(entry) => {
+                entries.push(format!("[{}] {}",if entry.file_type().is_dir(){"DIR"}else{"FILE"},entry.path().strip_prefix(base)?.display()));
+            }
+            Err(err) => {
+                if let Some(p) = err.path().and_then(|p| p.strip_prefix(base).ok()) {
+                    entries.push(format!("[DENIED] {}", p.display()));
+                }
+            }
+        }
     }
+    let file_name = base.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     Ok(json!({"content":[{"type":"text","text":entries.join("\n")}],"structuredContent":{
-        "filePath":base,"fileName":base.file_name().unwrap_or_default(),"fileType":"directory"}}))
+        "filePath":base,"fileName":file_name,"fileType":"directory","entries":entries}}))
+}
+
+fn command_matches_blocked(command: &str, blocked: &str) -> bool {
+    let blocked = blocked.trim();
+    if blocked.is_empty() {
+        return false;
+    }
+    let blocked_name = Path::new(blocked)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(blocked);
+    command
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '`' | '$' | '"' | '\'' | '<' | '>'))
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| {
+            let tok_name = Path::new(tok)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(tok);
+            if cfg!(windows) {
+                tok.eq_ignore_ascii_case(blocked) || tok_name.eq_ignore_ascii_case(blocked_name)
+            } else {
+                tok == blocked || tok_name == blocked_name
+            }
+        })
+}
+
+fn available_shells(current: Option<&str>) -> Vec<String> {
+    let mut shells = Vec::new();
+    if let Some(cur) = current {
+        let cur = cur.trim();
+        if !cur.is_empty() {
+            shells.push(cur.to_owned());
+        }
+    }
+    let mut push_if_valid = |candidate: &str| {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && !shells.iter().any(|s| s == trimmed) {
+            if cfg!(windows) || Path::new(trimmed).is_file() {
+                shells.push(trimmed.to_owned());
+            }
+        }
+    };
+    if cfg!(windows) {
+        push_if_valid("powershell.exe");
+        push_if_valid("pwsh.exe");
+        push_if_valid("cmd.exe");
+    } else if cfg!(target_os = "android") {
+        if let Ok(prefix) = std::env::var("PREFIX") {
+            push_if_valid(&format!("{prefix}/bin/zsh"));
+            push_if_valid(&format!("{prefix}/bin/bash"));
+            push_if_valid(&format!("{prefix}/bin/sh"));
+        }
+        push_if_valid("/system/bin/sh");
+    } else {
+        if let Ok(env_shell) = std::env::var("SHELL") {
+            push_if_valid(&env_shell);
+        }
+        if cfg!(target_os = "macos") {
+            push_if_valid("/bin/zsh");
+            push_if_valid("/bin/bash");
+            push_if_valid("/bin/sh");
+        } else {
+            push_if_valid("/bin/bash");
+            push_if_valid("/bin/zsh");
+            push_if_valid("/bin/sh");
+        }
+        if let Ok(etc_shells) = std::fs::read_to_string("/etc/shells") {
+            for line in etc_shells.lines() {
+                let line = line.trim();
+                if !line.is_empty() && !line.starts_with('#') {
+                    push_if_valid(line);
+                }
+            }
+        }
+    }
+    shells
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    let prefix: String = s.chars().take(max_chars).collect();
+    format!("{prefix}… (truncated)")
+}
+
+fn truncate_json(val: &Value, max_chars: usize) -> Value {
+    match serde_json::to_string_pretty(val) {
+        Ok(s) if s.chars().count() <= max_chars => val.clone(),
+        Ok(s) => Value::String(truncate_str(&s, max_chars)),
+        Err(_) => Value::Null,
+    }
 }
 
 async fn history(app: &crate::app::App, record: &Value) -> Result<()> {
@@ -262,7 +444,14 @@ pub async fn recent(app: &crate::app::App) -> Result<Vec<Value>> {
     for name in ["history.previous.jsonl","history.jsonl"] {
         let path = app.dir.join(name); if !path.exists() { continue; }
         let mut lines = BufReader::new(tokio::fs::File::open(path).await?).lines();
-        while let Some(line) = lines.next_line().await? { records.push_back(serde_json::from_str(&line)?); while records.len() > 1000 { records.pop_front(); } }
+        while let Some(line) = lines.next_line().await? {
+            let trimmed = line.trim();
+            if trimmed.is_empty() { continue; }
+            if let Ok(record) = serde_json::from_str::<Value>(trimmed) {
+                records.push_back(record);
+                while records.len() > 1000 { records.pop_front(); }
+            }
+        }
     }
     Ok(records.into_iter().collect())
 }

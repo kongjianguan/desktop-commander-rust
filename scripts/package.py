@@ -61,11 +61,20 @@ def main():
         shutil.move(resources / "libpdfium.dylib",frameworks / "libpdfium.dylib")
         shutil.copytree(desktop / "Desktop Commander.app",helpers / "Desktop Commander Control.app",dirs_exist_ok=True,symlinks=True)
         shutil.copy2(ROOT / "LICENSE",resources / "LICENSE")
+        icon_src = ROOT / "resources/AppIcon.icns"
+        if icon_src.exists():
+            shutil.copy2(icon_src,resources / "AppIcon.icns")
+            helper_res = helpers / "Desktop Commander Control.app/Contents/Resources"
+            if helper_res.exists():
+                shutil.copy2(icon_src,helper_res / "AppIcon.icns")
         with (application / "Contents/Info.plist").open("wb") as output:
-            plistlib.dump({"CFBundleExecutable":"desktop-commander", "CFBundleIdentifier":"app.desktopcommander.rust",
+            plist_data = {"CFBundleExecutable":"desktop-commander", "CFBundleIdentifier":"app.desktopcommander.rust",
                 "CFBundleName":"Desktop Commander", "CFBundleDisplayName":"Desktop Commander",
                 "CFBundlePackageType":"APPL", "CFBundleShortVersionString":version,
-                "CFBundleVersion":version, "LSUIElement":True, "LSMinimumSystemVersion":"12.0"},output)
+                "CFBundleVersion":version, "LSUIElement":True, "LSMinimumSystemVersion":"12.0"}
+            if icon_src.exists():
+                plist_data["CFBundleIconFile"] = "AppIcon"
+            plistlib.dump(plist_data,output)
         certificate = os.environ.get("MACOS_CERTIFICATE_P12")
         if certificate:
             signing = ROOT / ".work/signing"

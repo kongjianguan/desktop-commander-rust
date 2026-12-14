@@ -23,7 +23,17 @@ impl Searches {
     pub async fn start(&self, args: &Value, path: &Path) -> Result<Value> {
         let mut sessions = self.sessions.lock().await;
         let expired: Vec<_> = sessions.iter().filter(|(_, s)| s.complete.load(Ordering::Acquire) && s.started.elapsed() > Duration::from_secs(300)).map(|(id, _)| id.clone()).collect();
-        for id in expired { let old = sessions.remove(&id).unwrap(); tokio::fs::remove_file(&old.path).await?; }
+        for id in expired { let old = sessions.remove(&id).unwrap(); let _ = tokio::fs::remove_file(&old.path).await; }
+        if sessions.len() >= 16 {
+            let oldest = sessions.iter()
+                .filter(|(_, s)| s.complete.load(Ordering::Acquire))
+                .min_by_key(|(_, s)| s.started)
+                .map(|(id, _)| id.clone());
+            if let Some(id) = oldest {
+                let old = sessions.remove(&id).unwrap();
+                let _ = tokio::fs::remove_file(&old.path).await;
+            }
+        }
         ensure!(sessions.len() < 16, "Search session limit reached (16)");
         let id = uuid::Uuid::new_v4().to_string();
         let session = Arc::new(Search { path: self.dir.join(format!("{id}.jsonl")), count: AtomicUsize::new(0),
@@ -69,7 +79,9 @@ impl Searches {
                         json!({"type": record["type"], "file": record["data"]["path"]["text"],
                             "line": record["data"]["line_number"], "text": record["data"]["lines"]["text"]})
                     };
-                    file.write_all(serde_json::to_string(&value)?.as_bytes()).await?; file.write_all(b"\n").await?;
+                    let mut encoded = serde_json::to_string(&value)?;
+                    encoded.push('\n');
+                    file.write_all(encoded.as_bytes()).await?;
                     file.flush().await?;
                     if active.count.fetch_add(1, Ordering::Release) + 1 >= maximum { capped = true; break; }
                 }
@@ -82,8 +94,13 @@ impl Searches {
             if let Err(error) = result { *active.error.lock().await = Some(format!("{error:#}")); }
             active.complete.store(true, Ordering::Release);
         });
+        let wait_session = session.clone();
         sessions.insert(id.clone(), session); drop(sessions);
-        tokio::time::sleep(Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(100).min(5000))).await;
+        let max_wait = Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(500).min(5000));
+        let deadline = Instant::now() + max_wait;
+        while !wait_session.complete.load(Ordering::Acquire) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
         self.more(&id, 0, 100).await
     }
     pub async fn more(&self, id: &str, offset: usize, length: usize) -> Result<Value> {
@@ -92,7 +109,14 @@ impl Searches {
         let mut lines = BufReader::new(tokio::fs::File::open(&session.path).await?).lines();
         let mut result = Vec::new(); let mut index = 0;
         while let Some(line) = lines.next_line().await? {
-            if index >= offset { result.push(serde_json::from_str::<Value>(&line)?); }
+            if line.trim().is_empty() { continue; }
+            if index >= offset {
+                match serde_json::from_str::<Value>(&line) {
+                    Ok(val) => result.push(val),
+                    Err(_) if !session.complete.load(Ordering::Acquire) => break,
+                    Err(err) => return Err(err.into()),
+                }
+            }
             index += 1;
             if result.len() >= length.min(1000) { break; }
         }
